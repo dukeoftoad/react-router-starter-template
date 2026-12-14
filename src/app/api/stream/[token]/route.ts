@@ -27,14 +27,25 @@ import { json, guard, CORS_HEADERS } from "@/lib/api";
 export { corsOptions as OPTIONS } from "@/lib/api";
 import { verifyToken } from "@/lib/stream/tokens";
 import { planRange, alignDown4096 } from "@/lib/stream/range";
-import { iteratorToStream } from "@/lib/stream/pipe";
+import { iteratorToStream, applyPatches, patchedSlice } from "@/lib/stream/pipe";
 import {
   anySignal,
   resumableBytes,
   type ByteIterator,
   type PumpRetryInfo,
 } from "@/lib/stream/pump";
-import { findMkvClusterInChunk, findMkvHeaderEnd, patchSegmentSizeUnknown } from "@/lib/stream/mkv";
+import {
+  buildMkvAudioTrackPatch,
+  findMkvClusterInChunk,
+  findMkvHeaderEnd,
+  patchSegmentSizeUnknown,
+  type BytePatch,
+} from "@/lib/stream/mkv";
+import {
+  buildMp4AudioTrackPatches,
+  locateTopLevelMoov,
+  parseMp4AudioTracks,
+} from "@/lib/stream/mp4";
 import { resolveSource, SourceUnavailableError } from "@/lib/telegram/resolve";
 import {
   formatTelegramError,
@@ -61,6 +72,21 @@ function baseHeaders(total: number, mime: string): Record<string, string> {
     ...CORS_HEADERS,
   };
 }
+
+/* ---------------- ?audio=N: server-assisted audio-track switching ----------------
+ *
+ * Browsers without the WebKit audioTracks API (Chrome/Edge/Firefox) always
+ * decode the FIRST audio track of a Matroska/MP4 file. The player reloads the
+ * stream with ?audio=<index> and the route rewrites the container header on
+ * the fly — MKV: non-selected audio TrackEntries become same-size Void
+ * elements; MP4: non-selected audio traks become same-size `free` atoms — so
+ * byte offsets, total size and every Range calculation stay untouched.
+ * Same-length substitution is applied to the byte windows that overlap the
+ * rewritten header region. */
+
+const AUDIO_PATCH_TTL_MS = 10 * 60 * 1000;
+const AUDIO_PATCH_NEG_TTL_MS = 2 * 60 * 1000;
+const audioPatchCache = new Map<string, { exp: number; patches: BytePatch[] | null }>();
 
 export async function GET(
   req: NextRequest,
@@ -223,6 +249,11 @@ async function serve(
     fromByteParam >= hdrEndParam &&
     fromByteParam < source.total;
 
+  // ?audio=<n>: keep only audio track n (0-based among audio tracks).
+  const audioRaw = url.searchParams.get("audio");
+  const audioKeep = audioRaw === null ? NaN : Number(audioRaw);
+  const wantsAudioPatch = Number.isInteger(audioKeep) && audioKeep >= 0 && audioKeep < 64;
+
   const virtualTotal = isSpliced ? hdrEndParam + (source.total - fromByteParam) : source.total;
   const maxChunk = streamChunkBytes();
   const planned = planRange(req.headers.get("range"), virtualTotal, maxChunk);
@@ -245,6 +276,96 @@ async function serve(
 
   if (req.method === "HEAD") {
     return new Response(null, { status: planned.status, headers });
+  }
+
+  /** Fetch [start, end) bytes via MTProto, 4096-aligned, sliced to the range. */
+  const fetchBytes = async (
+    client: Awaited<ReturnType<typeof getTelegramClient>>,
+    start: number,
+    end: number
+  ): Promise<Buffer> => {
+    const aligned = Math.floor(start / 4096) * 4096;
+    const chunks: Buffer[] = [];
+    for await (const c of client.iterDownload(source.message!, {
+      offset: bigInt(aligned),
+      limit: end - aligned,
+      requestSize: Math.min(131072, streamPartBytes()),
+      signal: req.signal,
+    })) {
+      chunks.push(Buffer.from(c));
+    }
+    return Buffer.concat(chunks).subarray(start - aligned);
+  };
+
+  const computeAudioPatches = async (
+    keep: number,
+    headRelevant: boolean,
+    tailRelevant: boolean
+  ): Promise<BytePatch[] | null> => {
+    const cacheKey = `${mkvKey}:${keep}`;
+    const cached = audioPatchCache.get(cacheKey);
+    if (cached && cached.exp > Date.now()) return cached.patches;
+
+    let patches: BytePatch[] | null = null;
+    const client = await getTelegramClient();
+    const headLimit = Math.min(262144, source.total);
+    let head = await fetchBytes(client, 0, headLimit);
+    const isMkv =
+      head.length >= 4 && head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3;
+
+    if (isMkv) {
+      // The Tracks element sits near the file start; 256 KB covers it for
+      // virtually every MKV. When it does not, fall back to the first track.
+      const patch = buildMkvAudioTrackPatch(head, keep);
+      patches = patch ? [patch] : null;
+    } else {
+      // MP4: moov at the start (may exceed the snapshot) or at the end.
+      const headAudio = parseMp4AudioTracks(head, null);
+      if (headAudio.length === 0) {
+        const moov = locateTopLevelMoov(head);
+        if (moov && moov.start + moov.size > head.length && moov.size <= 24 * 1024 * 1024) {
+          head = await fetchBytes(client, 0, moov.start + moov.size);
+        }
+      }
+      let res = buildMp4AudioTrackPatches(head, null, source.total, keep);
+      if (!res && tailRelevant && source.total > head.length) {
+        const tailLimit = Math.min(262144, source.total);
+        const tail = await fetchBytes(client, source.total - tailLimit, source.total);
+        res = buildMp4AudioTrackPatches(head, tail, source.total, keep);
+        if (!res) {
+          // A moov larger than the tail snapshot — refetch its exact size.
+          const tmoov = locateTopLevelMoov(tail);
+          if (tmoov && tmoov.start + tmoov.size > tail.length && tmoov.size <= 24 * 1024 * 1024) {
+            const bigTail = await fetchBytes(client, source.total - tmoov.size, source.total);
+            res = buildMp4AudioTrackPatches(head, bigTail, source.total, keep);
+          }
+        }
+      }
+      patches = res ? res.patches : null;
+    }
+
+    audioPatchCache.set(cacheKey, {
+      exp: Date.now() + (patches ? AUDIO_PATCH_TTL_MS : AUDIO_PATCH_NEG_TTL_MS),
+      patches,
+    });
+    return patches;
+  };
+
+  // Compute the same-length header rewrite only when the served range can
+  // actually overlap a header region (MKV header at the file start; MP4 moov
+  // at the start or the end). Mid-file chunk requests skip the fetch entirely.
+  let audioPatches: BytePatch[] | null = null;
+  if (wantsAudioPatch) {
+    const headRelevant = planned.start < 512 * 1024;
+    const tailRelevant = planned.end >= source.total - 512 * 1024;
+    if (headRelevant || tailRelevant) {
+      try {
+        audioPatches = await computeAudioPatches(audioKeep, headRelevant, tailRelevant);
+      } catch (err) {
+        if (isSessionInvalidatedError(err)) await resetTelegramClient();
+        audioPatches = null;
+      }
+    }
   }
 
   const retryLog = (info: PumpRetryInfo): void =>
@@ -315,6 +436,12 @@ async function serve(
                 out = Buffer.concat(parts);
                 if (vPos === 0) out = patchSegmentSizeUnknown(out);
               }
+              // ?audio=N: substitute the audio-selected header bytes (the
+              // Tracks element lives inside this header region; virtual and
+              // file offsets are identical there).
+              if (audioPatches && audioPatches.length > 0) {
+                out = patchedSlice(out, vPos, audioPatches);
+              }
               controller.enqueue(out);
               vPos += need;
               if (vPos > vEnd) controller.close();
@@ -373,10 +500,15 @@ async function serve(
       onRetry: retryLog,
     });
 
-    const stream = iteratorToStream(pump, {
-      capBytes: planned.contentLength,
-      signal: req.signal,
-    });
+    const stream = iteratorToStream(
+      audioPatches && audioPatches.length > 0
+        ? applyPatches(pump, planned.start, audioPatches)
+        : pump,
+      {
+        capBytes: planned.contentLength,
+        signal: req.signal,
+      }
+    );
 
     return new Response(stream, { status: planned.status, headers });
   } catch (err) {

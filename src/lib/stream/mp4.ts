@@ -10,6 +10,8 @@
  * Pure functions: Buffer in, metadata out. Covered by tests/trackmeta.test.ts.
  */
 
+import type { BytePatch } from "./mkv";
+
 export interface Mp4AudioTrack {
   /** Index among AUDIO tracks only (0 = first audio track in the file). */
   index: number;
@@ -21,6 +23,8 @@ export interface Mp4AudioTrack {
 
 interface Box {
   type: string;
+  /** Offset of the box start (its size field). */
+  start: number;
   /** Offset of the box body (after size + type fields). */
   bodyStart: number;
   /** End offset of the box body (exclusive). */
@@ -64,7 +68,7 @@ function iterBoxes(buf: Buffer, start: number, end: number, cb: (box: Box) => vo
     const bodyStart = pos + headerLen;
     const boxEnd = Math.min(pos + size, end);
     if (bodyStart > boxEnd) return;
-    cb({ type, bodyStart, bodyEnd: boxEnd });
+    cb({ type, start: pos, bodyStart, bodyEnd: boxEnd });
     pos = pos + size;
     if (pos <= pos - size) return; // overflow guard
   }
@@ -156,6 +160,30 @@ function locateMoov(
   return null;
 }
 
+/** Locate the top-level moov atom in a head/tail snapshot. Returns the
+ * snapshot-relative atom start and its DECLARED size (may exceed the snapshot
+ * when truncated), or null when no top-level moov is visible. */
+export function locateTopLevelMoov(snapshot: Buffer): { start: number; size: number } | null {
+  try {
+    let pos = 0;
+    while (pos + 8 <= snapshot.length) {
+      let size = readU32(snapshot, pos);
+      if (size === 1) {
+        if (pos + 16 > snapshot.length) return null;
+        size = readU64(snapshot, pos + 8);
+      } else if (size === 0) {
+        size = snapshot.length - pos;
+      }
+      if (size < 8) return null;
+      if (typeAt(snapshot, pos + 4) === "moov") return { start: pos, size };
+      pos += size;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Parse audio-track metadata from an MP4 head snapshot (first N bytes) and,
  * when the moov lives at the end of the file, a tail snapshot (last N bytes).
@@ -178,5 +206,85 @@ export function parseMp4AudioTracks(head: Buffer, tail: Buffer | null = null): M
     return tracks;
   } catch {
     return [];
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * Audio-track selection patching (?audio=N)
+ *
+ * Browsers without the WebKit audioTracks API always decode the FIRST audio
+ * trak in moov. To switch tracks we rewrite moov in place: every non-selected
+ * audio trak atom is replaced by a `free` atom of exactly the same byte size,
+ * so chunk offsets (stco) stay valid and the total file size is unchanged.
+ * ------------------------------------------------------------------------ */
+
+export interface Mp4PatchResult {
+  /** One same-length substitution per dropped audio trak. */
+  patches: BytePatch[];
+  /** Metadata of the audio tracks that REMAIN after the patch. */
+  remaining: Mp4AudioTrack[];
+}
+
+/**
+ * Build trak-removal patches so only audio track `keepAudioIndex` (0-based
+ * among audio traks) stays in the served stream. `head`/`tail` are the file
+ * prefix/suffix snapshots (as fetched by the stream route), `total` the exact
+ * file size — needed to translate tail-snapshot offsets into file offsets.
+ * Returns null when the moov cannot be parsed or there are fewer than two
+ * audio tracks.
+ */
+export function buildMp4AudioTrackPatches(
+  head: Buffer,
+  tail: Buffer | null,
+  total: number,
+  keepAudioIndex: number
+): Mp4PatchResult | null {
+  try {
+    if (head.length < 12) return null;
+    const moov = locateMoov(head, tail);
+    if (!moov) return null;
+    const snapshot = moov.buf;
+    const snapshotIsTail = tail !== null && snapshot === tail;
+    const base = snapshotIsTail ? total - tail!.length : 0;
+    if (base < 0) return null;
+
+    interface TrakInfo {
+      box: Box;
+      audio: (Omit<Mp4AudioTrack, "index"> & { index: number }) | null;
+    }
+    const traks: TrakInfo[] = [];
+    iterBoxes(snapshot, moov.box.bodyStart, moov.box.bodyEnd, (trak) => {
+      if (trak.type !== "trak") return;
+      const audio = parseTrakAudio(snapshot, trak.bodyStart, trak.bodyEnd);
+      traks.push({
+        box: trak,
+        audio: audio ? { index: traks.filter((t) => t.audio).length, ...audio } : null,
+      });
+    });
+
+    const audioTraks = traks.filter((t) => t.audio !== null);
+    if (audioTraks.length < 2) return null; // nothing to switch
+    if (!Number.isInteger(keepAudioIndex) || keepAudioIndex < 0 || keepAudioIndex >= audioTraks.length) {
+      return null;
+    }
+    const keep = audioTraks[keepAudioIndex].audio!;
+
+    const patches: BytePatch[] = [];
+    for (const trak of audioTraks) {
+      if (trak.audio!.index === keep.index) continue;
+      // Atom header is 8 bytes (size + type) or 16 with largesize; a trak atom
+      // is always far below 4 GB, so the 32-bit form is what muxers emit.
+      const atomSize = trak.box.bodyEnd - trak.box.bodyStart + (trak.box.bodyStart - trak.box.start);
+      if (atomSize < 8 || atomSize >= 2 ** 32) return null;
+      const bytes = Buffer.alloc(atomSize);
+      bytes.writeUInt32BE(atomSize, 0);
+      bytes.write("free", 4, "latin1");
+      const absStart = base + trak.box.start;
+      patches.push({ start: absStart, end: absStart + atomSize, bytes });
+    }
+    if (patches.length === 0) return null;
+    return { patches, remaining: [{ ...keep, index: 0 }] };
+  } catch {
+    return null;
   }
 }

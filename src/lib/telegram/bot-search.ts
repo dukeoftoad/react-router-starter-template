@@ -21,6 +21,12 @@ const POLL_MS = 700;
 // reads fewer messages per poll than the search loop.
 const FILE_POLL_MS = 2_200;
 const FILE_POLL_LIMIT = 12;
+// Once a Start/deep-link step engages, the file bot usually has to PREPARE the
+// video (catalog lookup, copy) before sending it. Give that flow a longer
+// window and a slower cadence: 75s / 3.2s ≈ 23 polls + the fixed steps stays
+// safely under the 50-subrequest free-plan cap.
+const FILE_WAIT_START_MS = 75_000;
+const FILE_POLL_START_MS = 3_200;
 const RESULT_TTL_SEC = 5 * 60;
 
 interface BotStartLink { bot: string; startParam: string; }
@@ -396,6 +402,11 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
   if (!selection) throw new Error("This search result expired. Search for the movie again.");
   const client = await getTelegramClient();
 
+  // Step trace for diagnostics: surfaced in the timeout error so a failing
+  // bot workflow can be pinpointed without server log access.
+  const trace: string[] = [`click:${selection.action}@${selection.bot}`];
+  const startedAt = Date.now();
+
   let activeBot = selection.bot;
   let entity = await getEntity(activeBot);
   const beforeSelection = await client.getMessages(
@@ -403,6 +414,7 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
     { limit: 50 }
   );
   let existingDocuments = documentKeysFromMessages(beforeSelection);
+  trace.push(`dialog:${existingDocuments.size} known files`);
   const originalResultMessage = beforeSelection.find(
     (item): item is Api.Message => item instanceof Api.Message && item.id === selection.messageId
   );
@@ -430,7 +442,19 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
 
     // Some bots return the file's t.me deep link as the callback answer URL.
     startLink = parseBotStartLink(answer?.url);
+    trace.push(startLink ? `callback→link:${startLink.bot}` : "callback:no-link");
   }
+
+  // Once a Start/deep-link step engages, the file bot usually has to PREPARE
+  // the video first — wait longer and poll slower in that mode.
+  let startedFlow = startLink != null;
+  let deadline = Date.now() + (startLink ? FILE_WAIT_START_MS : FILE_WAIT_MS);
+  const extendForStart = () => {
+    if (!startedFlow) {
+      startedFlow = true;
+      deadline = Math.max(deadline, Date.now() + FILE_WAIT_START_MS);
+    }
+  };
 
   if (startLink) {
     activeBot = startLink.bot;
@@ -438,9 +462,9 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
     // Snapshot the destination chat before pressing Start, so old files are ignored.
     existingDocuments = await existingDocumentKeys(client, entity);
     await startBotFromLink(client, startLink, entity);
+    trace.push(`start→${activeBot}`);
   }
 
-  const deadline = Date.now() + FILE_WAIT_MS;
   while (Date.now() < deadline) {
     const items = await client.getMessages(entity as Parameters<typeof client.getMessages>[0], { limit: FILE_POLL_LIMIT });
     const candidates = items
@@ -451,7 +475,10 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
       const doc = extractDocument(message);
       if (!doc) continue;
       const key = documentKey(message);
-      if (key && !existingDocuments.has(key)) return sourceFor(activeBot, doc);
+      if (key && !existingDocuments.has(key)) {
+        trace.push(`file@${doc.messageId}`);
+        return sourceFor(activeBot, doc);
+      }
     }
 
     // A callback can edit its original result message or post a follow-up
@@ -473,9 +500,11 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
         if (followUp) {
           startLink = followUp.link;
           activeBot = startLink.bot;
+          extendForStart();
           entity = await getEntity(activeBot);
           existingDocuments = await existingDocumentKeys(client, entity);
           await startBotFromLink(client, startLink, entity);
+          trace.push(`followup→start:${activeBot}`);
           break;
         }
 
@@ -485,15 +514,19 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
           (isNewFollowUp || (isEditedOriginal && !originallyHadStartButton));
         if (hasNewStartButton) {
           startLink = { bot: activeBot, startParam: "" };
+          extendForStart();
           await startBotFromLink(client, startLink, entity);
+          trace.push(`keyboard→/start:${activeBot}`);
           break;
         }
       }
     }
-    await delay(FILE_POLL_MS);
+    await delay(startedFlow ? FILE_POLL_START_MS : FILE_POLL_MS);
   }
 
   throw new Error(
-    "The bot did not send a new video after the selection and Start steps. The bot may require another confirmation or may have returned an unsupported link."
+    "The bot did not send a new video after the selection and Start steps. " +
+      "The bot may require another confirmation or may have returned an unsupported link. " +
+      `(steps: ${trace.join(" → ")}, waited ${Math.round((Date.now() - startedAt) / 1000)}s)`
   );
 }

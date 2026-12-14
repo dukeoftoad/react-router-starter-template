@@ -209,6 +209,10 @@ export function Player({
   const [audioOpen, setAudioOpen] = useState(false);
   const [audioTracks, setAudioTracks] = useState<AudioTrackOption[]>([]);
   const [serverTracks, setServerTracks] = useState<ServerTrackMeta[] | null>(null);
+  // Server-assisted audio selection for browsers without the WebKit
+  // audioTracks API: reload the stream with ?audio=<index>.
+  const [audioOverride, setAudioOverride] = useState<number | null>(null);
+  const resumeAfterSwitchRef = useRef<{ time: number; paused: boolean } | null>(null);
   const [retrySelection, setRetrySelection] = useState<MediaSource | null>(null);
   const [playbackAttempt, setPlaybackAttempt] = useState(0);
   const [streamSrc, setStreamSrc] = useState<string | null>(null);
@@ -357,6 +361,26 @@ export function Player({
     };
   }, []);
 
+  /* ---------- unified audio-track model ----------
+   * WebKit (LG TV / Safari) exposes video.audioTracks → full switching.
+   * Everywhere else the server-parsed metadata lists the languages and the
+   * stream route serves a single-audio remux via ?audio=<index>, so the Audio
+   * control both shows and SWITCHES tracks on every browser. */
+  const browserApiAvailable = audioTracks.length > 0;
+  const serverTrackOptions: AudioTrackOption[] = (serverTracks ?? []).map((t) => ({
+    index: t.index,
+    label: serverTrackLabel(t),
+    language: t.languageIetf || t.language || "",
+    enabled: audioOverride != null ? t.index === audioOverride : t.index === 0,
+  }));
+  const trackOptions: AudioTrackOption[] = browserApiAvailable
+    ? audioTracks
+    : serverTrackOptions;
+  const canSwitchTracks = browserApiAvailable || serverTrackOptions.length > 1;
+  const showAudioButton = trackOptions.length > 0;
+  const activeTrackLabel =
+    trackOptions.find((t) => t.enabled)?.label ?? trackOptions[0]?.label ?? "";
+
   /* Resolve the stream URL through the LAN cache when this device has one
    * configured and reachable; falls back to the direct server otherwise.
    * Re-probes (forced) on playback retries so a cache that went down stops
@@ -364,21 +388,52 @@ export function Player({
   useEffect(() => {
     let cancelled = false;
     const cacheUrl = getLanCacheUrl();
+    // Server-side single-audio remux for browsers without native switching.
+    const audioSuffix =
+      !browserApiAvailable && audioOverride != null ? `?audio=${audioOverride}` : "";
     if (!cacheUrl) {
       // Deferred one tick: no synchronous setState inside the effect.
-      const timer = setTimeout(() => setStreamSrc(`/api/stream/${encodeURIComponent(token)}`), 0);
+      const timer = setTimeout(
+        () => setStreamSrc(`/api/stream/${encodeURIComponent(token)}${audioSuffix}`),
+        0
+      );
       return () => {
         cancelled = true;
         clearTimeout(timer);
       };
     }
     void probeLanCache(cacheUrl, playbackAttempt > 0).then((ok) => {
-      if (!cancelled) setStreamSrc(resolveStreamSrc(token, cacheUrl, ok));
+      if (!cancelled) setStreamSrc(resolveStreamSrc(token, cacheUrl, ok) + audioSuffix);
     });
     return () => {
       cancelled = true;
     };
-  }, [token, playbackAttempt]);
+  }, [token, playbackAttempt, audioOverride, browserApiAvailable]);
+
+  /* Re-load position/paused state after an audio-track switch reloads src. */
+  useEffect(() => {
+    const v = videoRef.current;
+    const resume = resumeAfterSwitchRef.current;
+    if (!v || !resume || !streamSrc) return;
+    resumeAfterSwitchRef.current = null;
+    const onLoaded = () => {
+      try {
+        if (Number.isFinite(resume.time) && resume.time > 0) v.currentTime = resume.time;
+      } catch {
+        /* the range may not be seekable yet — keep playing from the start */
+      }
+      if (!resume.paused) void v.play().catch(() => undefined);
+    };
+    if (v.readyState >= 1) onLoaded();
+    else v.addEventListener("loadedmetadata", onLoaded, { once: true });
+    return () => v.removeEventListener("loadedmetadata", onLoaded);
+  }, [streamSrc]);
+
+  /* A new source starts clean: drop any audio override from the previous one. */
+  useEffect(() => {
+    const t = setTimeout(() => setAudioOverride(null), 0);
+    return () => clearTimeout(t);
+  }, [token]);
 
   useEffect(() => {
     return () => {
@@ -597,25 +652,6 @@ export function Player({
     router.replace(`/movie/${movieId}`);
   }, [movieId, router]);
 
-  /* ---------- unified audio-track model ----------
-   * WebKit (LG TV / Safari) exposes video.audioTracks → full switching.
-   * Everywhere else the server-parsed metadata still lists the languages so
-   * the Audio control is present and informative. */
-  const browserApiAvailable = audioTracks.length > 0;
-  const trackOptions: AudioTrackOption[] = browserApiAvailable
-    ? audioTracks
-    : (serverTracks ?? []).map((t) => ({
-        index: t.index,
-        label: serverTrackLabel(t),
-        language: t.languageIetf || t.language || "",
-        // Browsers without the audioTracks API always decode the first track.
-        enabled: t.index === 0,
-      }));
-  const canSwitchTracks = browserApiAvailable;
-  const showAudioButton = trackOptions.length > 0;
-  const activeTrackLabel =
-    trackOptions.find((t) => t.enabled)?.label ?? trackOptions[0]?.label ?? "";
-
   /* ---------- keyboard (player-level, capture) ---------- */
   useEffect(() => {
     function onKeydown(e: KeyboardEvent) {
@@ -738,21 +774,38 @@ export function Player({
   }
 
   function selectAudioTrack(index: number) {
+    setControlsVisible(true);
     const video = videoRef.current as VideoWithAudioTracks | null;
     const tracks = video?.audioTracks;
-    if (!tracks || index < 0 || index >= tracks.length) return;
+    if (browserApiAvailable && tracks && index >= 0 && index < tracks.length) {
+      // Copy into a plain array first: AudioTrackList objects are live platform
+      // collections the lint treats as immutable, and indexed writes on the
+      // collection itself are exactly what we want to avoid.
+      const list = Array.from(tracks);
+      list.forEach((track, i) => {
+        track.enabled = i === index;
+      });
+      setAudioTracks(readAudioTracks(video));
+      setAudioOpen(false);
+      showOsd(`Audio · ${list[index]?.label || languageLabel(list[index]?.language || "") || `Track ${index + 1}`}`);
+      poke();
+      return;
+    }
 
-    // Copy into a plain array first: AudioTrackList objects are live platform
-    // collections the lint treats as immutable, and indexed writes on the
-    // collection itself are exactly what we want to avoid.
-    const list = Array.from(tracks);
-    list.forEach((track, i) => {
-      track.enabled = i === index;
-    });
-    setAudioTracks(readAudioTracks(video));
+    // No platform track API (Chrome / Edge / Firefox): the stream route serves
+    // a same-length container rewrite with only the chosen audio track, so we
+    // reload the stream with ?audio=<index> and resume where we were.
+    const server = serverTracks ?? [];
+    if (index < 0 || index >= server.length) return;
+    if (index === audioOverride) {
+      setAudioOpen(false);
+      return;
+    }
+    const v = videoRef.current;
+    resumeAfterSwitchRef.current = v ? { time: v.currentTime, paused: v.paused } : null;
+    setAudioOverride(index);
     setAudioOpen(false);
-    setControlsVisible(true);
-    showOsd(`Audio · ${list[index]?.label || languageLabel(list[index]?.language || "") || `Track ${index + 1}`}`);
+    showOsd(`Audio · ${serverTrackLabel(server[index])}`);
     poke();
   }
 

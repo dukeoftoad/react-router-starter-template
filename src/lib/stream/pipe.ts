@@ -5,12 +5,59 @@
  *  - optional leading-byte skip (for 4096-aligned Telegram offsets),
  *  - a hard byte cap per response,
  *  - abort propagation (client disconnect cancels the upstream download).
+ *
+ * Also hosts the ?audio=N substitution helpers: every patch is a SAME-LENGTH
+ * byte rewrite of a container-header region, so chunk sizes, Content-Length
+ * and Range arithmetic are never affected.
  */
+
+import type { BytePatch } from "./mkv";
 
 export interface PipeOptions {
   capBytes: number;
   skipBytes?: number;
   signal?: AbortSignal;
+}
+
+/** Substitute same-length patch bytes into a buffer at absolute `absStart`. */
+export function patchedSlice(buf: Uint8Array, absStart: number, patches: BytePatch[]): Uint8Array {
+  const endPos = absStart + buf.length;
+  let affected = false;
+  for (const p of patches) {
+    if (p.start < endPos && p.end > absStart) {
+      affected = true;
+      break;
+    }
+  }
+  if (!affected) return buf;
+
+  const pieces: Uint8Array[] = [];
+  let cPos = absStart;
+  let cOff = 0;
+  for (const p of patches) {
+    const ovStart = Math.max(cPos, p.start);
+    const ovEnd = Math.min(endPos, p.end);
+    if (ovStart >= ovEnd) continue;
+    if (ovStart > cPos) pieces.push(Buffer.from(buf.subarray(cOff, cOff + (ovStart - cPos))));
+    pieces.push(Buffer.from(p.bytes.subarray(ovStart - p.start, ovEnd - p.start)));
+    cOff += ovStart - cPos + (ovEnd - ovStart);
+    cPos = ovEnd;
+  }
+  if (cPos < endPos) pieces.push(Buffer.from(buf.subarray(cOff)));
+  return Buffer.concat(pieces);
+}
+
+/** Async-iterator wrapper: applies patches to every chunk in order. */
+export async function* applyPatches(
+  iter: AsyncIterable<Uint8Array>,
+  startPos: number,
+  patches: BytePatch[]
+): AsyncGenerator<Uint8Array> {
+  let pos = startPos;
+  for await (const chunk of iter) {
+    yield patchedSlice(chunk, pos, patches);
+    pos += chunk.length;
+  }
 }
 
 export function iteratorToStream(

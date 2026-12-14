@@ -279,3 +279,161 @@ export function patchSegmentSizeUnknown(header: Uint8Array): Uint8Array {
   }
   return out;
 }
+
+/* --------------------------------------------------------------------------
+ * Audio-track selection patching (?audio=N)
+ *
+ * A browser without the WebKit audioTracks API (Chrome/Edge/Firefox) always
+ * decodes the FIRST audio TrackEntry. To let those browsers switch tracks we
+ * rewrite the Tracks element in place: every non-selected audio TrackEntry is
+ * replaced by an EBML Void element of exactly the same byte length, so every
+ * other byte of the file — including all Cluster offsets and the total file
+ * size — stays identical and HTTP Range / seek logic is untouched.
+ * ------------------------------------------------------------------------ */
+
+/** A same-length byte substitution over an absolute file range. */
+export interface BytePatch {
+  /** File byte where the substitution begins (inclusive). */
+  start: number;
+  /** File byte where the substitution ends (exclusive). */
+  end: number;
+  /** Replacement bytes; length MUST equal end - start. */
+  bytes: Uint8Array;
+}
+
+/** Encode an EBML VINT size field for `value` using exactly `length` bytes. */
+function encodeVintSize(value: number, length: number): Buffer {
+  const out = Buffer.alloc(length);
+  const marker = 0x80 >> (length - 1);
+  let v = value;
+  for (let i = length - 1; i >= 1; i -= 1) {
+    out[i] = v & 0xff;
+    v = Math.floor(v / 256);
+  }
+  out[0] = marker | v;
+  return out;
+}
+
+/** Build an EBML Void (0xEC) element that occupies exactly `total` bytes. */
+function buildVoid(total: number): Buffer | null {
+  if (total < 3) return null;
+  for (let lenSize = 1; lenSize <= 4; lenSize += 1) {
+    const content = total - 1 - lenSize;
+    // An all-ones payload would encode "unknown size", so keep one value spare.
+    const max = 2 ** (7 * lenSize) - 2;
+    if (content >= 0 && content <= max) {
+      const out = Buffer.alloc(total);
+      out[0] = 0xec;
+      encodeVintSize(content, lenSize).copy(out, 1);
+      return out;
+    }
+  }
+  return null;
+}
+
+/**
+ * Rewrite the MKV Tracks element so only audio track `keepAudioIndex`
+ * (0-based among audio entries) remains, replacing the other audio
+ * TrackEntries with same-size Void elements.
+ *
+ * `headerBuf` is the file prefix containing EBML header + Segment Info +
+ * Tracks (the same snapshot the MKV cluster-seek splicer already caches).
+ * Returns null when the container is not a parseable MKV header, the Tracks
+ * element is truncated, or the file has fewer than two audio tracks.
+ */
+export function buildMkvAudioTrackPatch(
+  headerBuf: Buffer,
+  keepAudioIndex: number
+): BytePatch | null {
+  try {
+    if (headerBuf.length < 16) return null;
+    const TRACKS_ID = [0x16, 0x54, 0xae, 0x6b];
+    const SEGMENT_ID = [0x18, 0x53, 0x80, 0x67];
+    const TRACK_ENTRY_ID = 0xae;
+    const TRACK_TYPE_ID = 0x83;
+
+    type Span = { start: number; bodyStart: number; end: number };
+    const holder: Span[] = [];
+    // Like iterEbmlChildren, but reports the ELEMENT start (ID byte) too —
+    // the patch must cover the whole child element, not just its body.
+    const iterElems = (
+      start: number,
+      end: number,
+      cb: (id: number, elemStart: number, bodyStart: number, bodyLen: number) => void
+    ): void => {
+      let pos = start;
+      while (pos < end) {
+        const id = readEbmlId(headerBuf, pos);
+        if (!id) return;
+        const size = readVint(headerBuf, pos + id.length);
+        if (!size) return;
+        const bodyStart = pos + id.length + size.length;
+        const bodyLen = size.unknown ? end - bodyStart : size.value;
+        if (bodyStart > end) return;
+        cb(id.id, pos, bodyStart, Math.min(bodyLen, end - bodyStart));
+        if (size.unknown) return;
+        pos = bodyStart + bodyLen;
+      }
+    };
+
+    iterElems(0, headerBuf.length, (topId, topStart, topBodyStart, topBodyLen) => {
+      if (holder.length > 0) return;
+      if (idMatches(topId, TRACKS_ID)) {
+        holder.push({ start: topStart, bodyStart: topBodyStart, end: topBodyStart + topBodyLen });
+      } else if (idMatches(topId, SEGMENT_ID)) {
+        iterElems(topBodyStart, topBodyStart + topBodyLen, (segId, segStart, segBodyStart, segBodyLen) => {
+          if (holder.length === 0 && idMatches(segId, TRACKS_ID)) {
+            holder.push({ start: segStart, bodyStart: segBodyStart, end: segBodyStart + segBodyLen });
+          }
+        });
+      }
+    });
+    const span = holder[0] ?? null;
+    if (!span) return null;
+
+    type Entry = { start: number; end: number; audio: boolean };
+    const entries: Entry[] = [];
+    iterElems(span.bodyStart, span.end, (entryId, elemStart, bodyStart, bodyLen) => {
+      const elemEnd = Math.min(bodyStart + bodyLen, span.end);
+      let audio = false;
+      if (entryId === TRACK_ENTRY_ID) {
+        iterElems(bodyStart, elemEnd, (childId, _cStart, childBodyStart, childBodyLen) => {
+          if (childId === TRACK_TYPE_ID && childBodyLen >= 1 && childBodyLen <= 2) {
+            audio = readUint(headerBuf, childBodyStart, childBodyLen) === 2;
+          }
+        });
+      }
+      entries.push({ start: elemStart, end: elemEnd, audio });
+    });
+
+    const audioEntries = entries.filter((e) => e.audio);
+    if (audioEntries.length < 2) return null; // nothing to switch
+    if (!Number.isInteger(keepAudioIndex) || keepAudioIndex < 0 || keepAudioIndex >= audioEntries.length) {
+      return null;
+    }
+    const keep = audioEntries[keepAudioIndex];
+
+    const parts: Buffer[] = [];
+    for (const e of entries) {
+      if (e.audio && e !== keep) {
+        const voidEl = buildVoid(e.end - e.start);
+        if (!voidEl || voidEl.length !== e.end - e.start) return null;
+        parts.push(voidEl);
+      } else {
+        parts.push(Buffer.from(headerBuf.subarray(e.start, e.end)));
+      }
+    }
+    // Trailing bytes after the last child (defensive; normally empty).
+    const lastEnd = entries.length > 0 ? entries[entries.length - 1].end : span.bodyStart;
+    if (lastEnd < span.end) {
+      parts.push(Buffer.from(headerBuf.subarray(lastEnd, span.end)));
+    }
+
+    const head = Buffer.from(headerBuf.subarray(span.start, span.bodyStart));
+    const bytes = Buffer.concat([head, ...parts]);
+    if (bytes.length !== span.end - span.start) return null;
+    return { start: span.start, end: span.end, bytes };
+  } catch {
+    return null;
+  }
+}
