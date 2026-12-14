@@ -16,6 +16,11 @@ import { getTelegramSearchBotAsync } from "@/lib/settings";
 const SEARCH_WAIT_MS = 14_000;
 const FILE_WAIT_MS = 42_000;
 const POLL_MS = 700;
+// The file-wait loop runs up to FILE_WAIT_MS inside a single request. Workers cap
+// subrequests per invocation (50 on the free plan), so it polls far less often and
+// reads fewer messages per poll than the search loop.
+const FILE_POLL_MS = 2_200;
+const FILE_POLL_LIMIT = 12;
 const RESULT_TTL_SEC = 5 * 60;
 
 interface BotStartLink { bot: string; startParam: string; }
@@ -437,7 +442,7 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
 
   const deadline = Date.now() + FILE_WAIT_MS;
   while (Date.now() < deadline) {
-    const items = await client.getMessages(entity as Parameters<typeof client.getMessages>[0], { limit: 50 });
+    const items = await client.getMessages(entity as Parameters<typeof client.getMessages>[0], { limit: FILE_POLL_LIMIT });
     const candidates = items
       .filter((item): item is Api.Message => item instanceof Api.Message && !item.out)
       .sort((a, b) => b.id - a.id);
@@ -485,7 +490,7 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
         }
       }
     }
-    await delay(POLL_MS);
+    await delay(FILE_POLL_MS);
   }
 
   throw new Error(
