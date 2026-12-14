@@ -1,0 +1,10 @@
+# Local development secrets for `npx wrangler dev` (never commit real values).
+# Copy to .dev.vars and fill in — wrangler dev loads this file automatically.
+BACKEND_ORIGIN=https://your-nebula.example.com
+TMDB_API_KEY=
+TELEGRAM_API_ID=
+TELEGRAM_API_HASH=
+TELEGRAM_SESSION=
+TELEGRAM_CHANNELS=
+TELEGRAM_SEARCH_BOT=
+# GATEWAY_PIN=

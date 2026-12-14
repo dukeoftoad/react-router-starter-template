@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta http-equiv="Content-Security-Policy" content="default-src * 'unsafe-inline' 'unsafe-eval' blob: data:; media-src * blob:; img-src * data: blob:;">
+  <meta name="theme-color" content="#080b12">
+  <title>Nebula TV</title>
+  <link rel="stylesheet" href="/tv/app.css">
+  <script>
+    /* Served from /tv/ on the web or bundled directly inside the webOS IPK (file://). */
+    window.NEBULA_DEFAULT_URL = "__NEBULA_URL__";
+    window.NEBULA_API_BASE = window.location.protocol === "file:" ? "__NEBULA_URL__" : window.location.origin;
+  </script>
+  <script src="/tv/app.js"></script>
+</head>
+<body>
+  <div id="nebula-app">
+    <div class="boot-screen">
+      <div class="brand-mark">N</div>
+      <div class="boot-title">NEBULA</div>
+      <div class="boot-message">Starting your TV experience…</div>
+    </div>
+  </div>
+</body>
+</html>

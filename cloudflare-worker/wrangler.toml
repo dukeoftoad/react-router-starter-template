@@ -1,0 +1,8 @@
+name = "nebula-gateway"
+main = "src/worker.js"
+compatibility_date = "2025-11-01"
+
+# No secrets or keys live in this file. Configure everything with
+# `npx wrangler secret put <NAME>` after the first deploy — see README.md:
+#   BACKEND_ORIGIN, TMDB_API_KEY, TELEGRAM_API_ID, TELEGRAM_API_HASH,
+#   TELEGRAM_SESSION, TELEGRAM_CHANNELS, TELEGRAM_SEARCH_BOT, GATEWAY_PIN

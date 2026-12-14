@@ -1,0 +1,222 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ============================================================
+   Nebula — Netflix-style dark theme tuned for TV (10-foot UI)
+   ============================================================ */
+
+:root {
+  --nb-bg: #0a0a10;
+  --nb-surface: #14141d;
+  --nb-surface-2: #1c1c28;
+  --nb-accent: #e11d2e;
+  --nb-accent-dark: #b31523;
+  --nb-text: #f5f5f7;
+  --nb-muted: #9b9ba8;
+  --nb-focus-ring: #ffffff;
+}
+
+html,
+body {
+  background: var(--nb-bg);
+  color: var(--nb-text);
+  font-family: "Inter", "Segoe UI", "Noto Sans", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior: none;
+}
+
+/* TV sets dislike tiny cursors & selection artifacts */
+body {
+  user-select: none;
+  min-height: 100vh;
+}
+input {
+  user-select: text;
+}
+
+/* ---------- Focus system (D-pad + pointer) ---------- */
+
+.focusable {
+  outline: none;
+  cursor: pointer;
+  transition: transform 140ms ease, box-shadow 140ms ease, background 140ms ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.focusable:focus {
+  outline: none;
+}
+
+/* Generic focus ring for buttons/nav items */
+.focusable:focus {
+  box-shadow: 0 0 0 3px var(--nb-focus-ring), 0 0 18px 2px rgba(255, 255, 255, 0.25);
+}
+
+/* Movie card focus: scale + glow, Netflix style */
+.focusable.card-focus:focus {
+  box-shadow: 0 0 0 4px var(--nb-focus-ring), 0 8px 40px 4px rgba(225, 29, 46, 0.45);
+  transform: scale(1.09);
+  z-index: 30;
+}
+
+.focusable.card-focus {
+  border-radius: 0.375rem;
+  will-change: transform;
+}
+
+/* ---------- Layout helpers ---------- */
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.row-fade {
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    black 2%,
+    black 96%,
+    transparent 100%
+  );
+}
+
+.hero-gradient {
+  background: linear-gradient(
+      to top,
+      var(--nb-bg) 0%,
+      rgba(10, 10, 16, 0.7) 35%,
+      rgba(10, 10, 16, 0.1) 70%,
+      rgba(10, 10, 16, 0.55) 100%
+    ),
+    linear-gradient(to right, rgba(10, 10, 16, 0.92) 0%, rgba(10, 10, 16, 0.35) 55%, transparent 85%);
+}
+
+.backdrop-blur-card {
+  background: rgba(20, 20, 29, 0.82);
+  backdrop-filter: blur(12px);
+}
+
+/* ---------- Badges ---------- */
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 9999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.badge-quality {
+  background: linear-gradient(135deg, #e11d2e, #ff6b3d);
+  color: #fff;
+}
+.badge-4k {
+  background: linear-gradient(135deg, #d4af37, #f5d76e);
+  color: #1a1a1a;
+}
+.badge-outline {
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  color: var(--nb-muted);
+}
+
+/* ---------- Player ---------- */
+
+.player-root {
+  position: fixed;
+  inset: 0;
+  background: #000;
+  z-index: 100;
+}
+
+.player-root video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+
+.player-controls {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 3rem 4vw 2.5rem;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.92), rgba(0, 0, 0, 0.6) 55%, transparent);
+  transition: opacity 300ms ease;
+}
+.player-controls.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.seek-track {
+  height: 0.5rem;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.25);
+  overflow: hidden;
+}
+.seek-fill {
+  height: 100%;
+  background: var(--nb-accent);
+  border-radius: 9999px;
+}
+
+/* ---------- Modal / overlay ---------- */
+
+.overlay-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 5, 10, 0.78);
+  backdrop-filter: blur(6px);
+  z-index: 80;
+}
+
+/* ---------- Spinner ---------- */
+
+.spinner {
+  width: 3.5rem;
+  height: 3.5rem;
+  border-radius: 9999px;
+  border: 4px solid rgba(255, 255, 255, 0.15);
+  border-top-color: var(--nb-accent);
+  animation: nb-spin 0.9s linear infinite;
+}
+@keyframes nb-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- Animations ---------- */
+
+@keyframes nb-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.fade-in {
+  animation: nb-fade-in 280ms ease both;
+}
+
+/* Reduced motion (accessibility) */
+@media (prefers-reduced-motion: reduce) {
+  .focusable,
+  .player-controls {
+    transition: none !important;
+  }
+  .fade-in {
+    animation: none;
+  }
+}

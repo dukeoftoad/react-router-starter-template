@@ -1,0 +1,14 @@
+{
+  "name": "nebula-lan-cache",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-dependency, pendrive-backed LAN streaming cache proxy for Nebula (Jio ONT USB / Raspberry Pi / any always-on machine).",
+  "main": "server.js",
+  "bin": { "nebula-lan-cache": "server.js" },
+  "scripts": {
+    "start": "node server.js",
+    "check": "node --check server.js"
+  },
+  "engines": { "node": ">=18" },
+  "license": "MIT"
+}

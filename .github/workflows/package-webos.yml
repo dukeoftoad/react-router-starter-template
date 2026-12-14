@@ -1,0 +1,37 @@
+name: Package LG webOS app
+
+on:
+  workflow_dispatch:
+    inputs:
+      deployment_url:
+        description: "Public HTTPS root URL of your Nebula Vercel deployment"
+        required: true
+        type: string
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out Nebula
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install webOS CLI
+        run: npm install --global @webos-tools/cli
+
+      - name: Package IPK
+        env:
+          DEPLOYMENT_URL: ${{ inputs.deployment_url }}
+        run: bash ./scripts/package-webos.sh "$DEPLOYMENT_URL"
+
+      - name: Upload installable IPK
+        uses: actions/upload-artifact@v4
+        with:
+          name: nebula-webos-ipk
+          path: webos/build/*.ipk
+          if-no-files-found: error
+          retention-days: 30

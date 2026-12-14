@@ -1,46 +1,43 @@
 {
 	"name": "react-router-starter-template",
-	"description": "Build a full-stack web application with React Router 7.",
-	"cloudflare": {
-		"label": "React Router Framework Starter",
-		"products": [
-			"Workers"
-		],
-		"categories": [
-			"storage"
-		],
-		"preview_icon_url": "https://imagedelivery.net/wSMYJvS3Xw-n339CbDyDIA/36a99c4a-8919-4e6e-ac9e-e55974407200/public",
-		"preview_image_url": "https://imagedelivery.net/wSMYJvS3Xw-n339CbDyDIA/65455e96-7992-425f-44e4-30f3e7d7f900/preview",
-		"publish": true
-	},
-	"dependencies": {
-		"isbot": "5.1.32",
-		"react": "19.2.1",
-		"react-dom": "19.2.1",
-		"react-router": "7.9.6"
-	},
-	"devDependencies": {
-		"@cloudflare/vite-plugin": "1.52.1",
-		"@react-router/dev": "7.9.6",
-		"@tailwindcss/vite": "4.1.17",
-		"@types/node": "24.10.1",
-		"@types/react": "19.2.7",
-		"@types/react-dom": "19.2.3",
-		"tailwindcss": "4.1.17",
-		"typescript": "5.9.3",
-		"vite": "^7.0.0",
-		"vite-tsconfig-paths": "5.1.4",
-		"wrangler": "4.136.1"
-	},
+	"description": "Nebula \u2014 Telegram/TMDB streaming for LG webOS TV, running natively on Cloudflare Workers.",
 	"private": true,
 	"scripts": {
-		"build": "react-router build",
-		"cf-typegen": "wrangler types && react-router typegen",
-		"check": "tsc && react-router build && wrangler deploy --dry-run",
+		"dev": "next dev",
+		"build": "DOCKER_BUILD=1 next build && opennextjs-cloudflare build --skipNextBuild",
+		"build:next": "next build",
+		"start": "next start",
 		"deploy": "wrangler deploy",
-		"dev": "react-router dev",
-		"preview": "npm run build && vite preview",
-		"typecheck": "npm run typegen && tsc -b"
+		"preview": "opennextjs-cloudflare preview",
+		"lint": "eslint",
+		"test": "vitest",
+		"test:run": "vitest run",
+		"typecheck": "tsc --noEmit",
+		"session": "node scripts/generate-session.js",
+		"check:tv": "node --check public/tv/app.js"
 	},
-	"type": "module"
+	"dependencies": {
+		"@neondatabase/serverless": "^1.2.2",
+		"big-integer": "^1.6.52",
+		"next": "16.5.1",
+		"postgres": "^3.4.5",
+		"qrcode-terminal": "^0.12.0",
+		"react": "19.3.1",
+		"react-dom": "19.3.1",
+		"teleproto": "^1.236.0"
+	},
+	"devDependencies": {
+		"@opennextjs/cloudflare": "^1.21.0",
+		"@types/node": "^24.19.4",
+		"@types/react": "^19",
+		"@types/react-dom": "^19",
+		"autoprefixer": "^10.4.21",
+		"eslint": "^10",
+		"eslint-config-next": "16.5.1",
+		"postcss": "^8.5.6",
+		"tailwindcss": "3.4.17",
+		"typescript": "^5",
+		"vitest": "^5.1.2",
+		"wrangler": "^4.160.1"
+	}
 }

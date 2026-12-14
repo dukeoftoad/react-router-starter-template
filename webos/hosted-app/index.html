@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src * 'unsafe-inline' 'unsafe-eval' blob:; media-src * blob:; img-src * data: blob:;">
+  <title>Nebula</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; background: #080b12; color: #f6f7fa; font-family: Arial, sans-serif; }
+    .screen { width: 100%; height: 100%; display: -webkit-box; display: -ms-flexbox; display: flex; -webkit-box-orient: vertical; -webkit-box-direction: normal; -ms-flex-direction: column; flex-direction: column; -webkit-box-align: center; -ms-flex-align: center; align-items: center; -webkit-box-pack: center; -ms-flex-pack: center; justify-content: center; }
+    .mark { width: 76px; height: 76px; line-height: 76px; border-radius: 20px; background: #e11d35; box-shadow: 0 12px 40px rgba(225,29,53,.35); color: #fff; text-align: center; font-size: 48px; font-weight: 900; }
+    .brand { margin-top: 22px; font-size: 28px; font-weight: 900; letter-spacing: 5px; }
+    .brand span { color: #ed3348; }
+    .status { margin-top: 12px; color: #929caf; font-size: 15px; }
+    .spinner { margin-top: 28px; width: 30px; height: 30px; border: 3px solid rgba(255,255,255,.2); border-top-color: #ed3348; border-radius: 50%; -webkit-animation: spin 1s linear infinite; animation: spin 1s linear infinite; }
+    @-webkit-keyframes spin { to { -webkit-transform: rotate(360deg); } }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .retry { display: none; margin-top: 24px; padding: 14px 24px; color: white; background: #e11d35; border: 0; border-radius: 8px; font-size: 16px; font-weight: 700; }
+    .retry:focus { outline: 3px solid white; outline-offset: 3px; }
+  </style>
+  <script>
+    var TARGET = "__NEBULA_URL__";
+    function boot() {
+      var label = document.getElementById("status");
+      if (TARGET && TARGET.indexOf("https://") === 0) {
+        label.textContent = "Connecting to your library…";
+        window.location.replace(TARGET);
+      } else {
+        label.textContent = "Nebula URL is missing. Rebuild the IPK with your HTTPS deployment URL.";
+        document.getElementById("retry").style.display = "inline-block";
+        document.getElementById("spinner").style.display = "none";
+      }
+    }
+    function retryLaunch() { boot(); }
+  </script>
+</head>
+<body onload="boot()">
+  <div class="screen">
+    <div class="mark">N</div>
+    <div class="brand">NEBULA<span>.</span></div>
+    <div class="status" id="status">Starting Nebula TV…</div>
+    <div class="spinner" id="spinner"></div>
+    <button class="retry" id="retry" type="button" onclick="retryLaunch()">Retry</button>
+  </div>
+</body>
+</html>
