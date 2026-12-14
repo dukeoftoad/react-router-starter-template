@@ -124,7 +124,14 @@ export function iteratorToStream(
       },
       async cancel() {
         done = true;
-        await iter.return?.(undefined as never);
+        // A rejected cleanup (dead transport, aborted pump) must never surface
+        // as an unhandled rejection — that kills the whole isolate and every
+        // SUBSEQUENT request on it starts failing with error 1101.
+        try {
+          await iter.return?.(undefined as never);
+        } catch {
+          /* cleanup after client disconnect is best-effort */
+        }
       },
     },
     { highWaterMark: 1 }

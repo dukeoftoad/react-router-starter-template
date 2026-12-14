@@ -98,7 +98,15 @@ export async function GET(
   const { token } = await params;
   // User keys can arrive via the nb_ucfg cookie (video element requests carry
   // cookies but cannot carry custom headers) or the x-nebula-config header.
-  return withRequestConfig(req, async () => serve(req, token));
+  try {
+    return await withRequestConfig(req, async () => serve(req, token));
+  } catch (err) {
+    // Last-resort guard: any escape from serve() becomes a readable JSON
+    // error instead of a Cloudflare 1101 page the client cannot interpret.
+    const detail = err instanceof Error ? err.message : String(err);
+    console.error("[nebula] stream handler crash:", err);
+    return json({ error: `Stream failed: ${detail}` }, { status: 502 });
+  }
 }
 
 async function serve(
@@ -278,21 +286,28 @@ async function serve(
     return new Response(null, { status: planned.status, headers });
   }
 
-  /** Fetch [start, end) bytes via MTProto, 4096-aligned, sliced to the range. */
+  /** Fetch [start, end) bytes via MTProto, 4096-aligned, sliced to the range.
+   * Downloads in ≤128KB slices (the largest size proven safe for iterDownload)
+   * under a hard 20s deadline so a dead transport can never hang the request. */
   const fetchBytes = async (
     client: Awaited<ReturnType<typeof getTelegramClient>>,
     start: number,
     end: number
   ): Promise<Buffer> => {
     const aligned = Math.floor(start / 4096) * 4096;
+    const deadline = anySignal([req.signal, AbortSignal.timeout(20_000)]);
+    const sliceSize = Math.min(131072, streamPartBytes());
     const chunks: Buffer[] = [];
-    for await (const c of client.iterDownload(source.message!, {
-      offset: bigInt(aligned),
-      limit: end - aligned,
-      requestSize: Math.min(131072, streamPartBytes()),
-      signal: req.signal,
-    })) {
-      chunks.push(Buffer.from(c));
+    for (let from = aligned; from < end; from += sliceSize) {
+      const limit = Math.min(sliceSize, end - from);
+      for await (const c of client.iterDownload(source.message!, {
+        offset: bigInt(from),
+        limit,
+        requestSize: sliceSize,
+        signal: deadline,
+      })) {
+        chunks.push(Buffer.from(c));
+      }
     }
     return Buffer.concat(chunks).subarray(start - aligned);
   };
@@ -362,7 +377,10 @@ async function serve(
       try {
         audioPatches = await computeAudioPatches(audioKeep, headRelevant, tailRelevant);
       } catch (err) {
-        if (isSessionInvalidatedError(err)) await resetTelegramClient();
+        // A failed header fetch most often means a broken transport — reset
+        // unconditionally so the next request gets a fresh connection.
+        await resetTelegramClient().catch(() => undefined);
+        console.error("[nebula] audio patch failed:", err);
         audioPatches = null;
       }
     }
