@@ -33,9 +33,17 @@ interface CachedSources {
   exp: number;
 }
 
+// Cached MTProto clients are recycled after this many uses. An isolate that
+// served several streams can develop a degraded transport (CPU-throttled
+// SessionLink tick loop, wedged socket) that fails with workerd resource
+// errors; recycling proactively hands each later request a fresh connection.
+const MAX_CLIENT_USES = 8;
+
 interface Cache {
   clients?: Map<string, TelegramClient>;
   connecting?: Map<string, Promise<TelegramClient>>;
+  /** Uses since creation per cached client, keyed like `clients`. */
+  clientUses?: Map<string, number>;
   rpcQueue?: Promise<unknown>;
   entities?: Map<string, { entity: unknown; exp: number }>;
   messages?: Map<string, { message: unknown; exp: number }>;
@@ -47,6 +55,7 @@ const g = globalThis as unknown as { __nbTg?: Cache };
 const cache: Cache = (g.__nbTg ??= {
   clients: new Map(),
   connecting: new Map(),
+  clientUses: new Map(),
   entities: new Map(),
   messages: new Map(),
   sources: new Map(),
@@ -145,6 +154,32 @@ export function formatTelegramError(err: unknown): string {
   return err instanceof Error ? err.message : String(err ?? "Telegram request failed.");
 }
 
+/**
+ * Transport-level failures worth one silent retry with a recycled client:
+ * wedged sockets, workerd resource aborts and generic connection resets. An
+ * isolate that just served several streams can throw these once and then
+ * work perfectly after the connection is rebuilt.
+ */
+export function isTransientTransportError(err: unknown): boolean {
+  if (err instanceof TelegramNotConfiguredError) return false;
+  if (isSessionInvalidatedError(err)) return false;
+  const msg = (err instanceof Error ? err.message : String(err ?? "")).toLowerCase();
+  return (
+    msg.includes("connection") ||
+    msg.includes("transport") ||
+    msg.includes("socket") ||
+    msg.includes("timed out") ||
+    msg.includes("timeout") ||
+    msg.includes("aborted") ||
+    msg.includes("exceeded") ||
+    msg.includes("resource") ||
+    msg.includes("network") ||
+    msg.includes("reset") ||
+    msg.includes("eof") ||
+    msg.includes("disconnected")
+  );
+}
+
 /** Reset the current credential set's client (all clients when unknown). */
 export async function resetTelegramClient(): Promise<void> {
   const creds = await effectiveTelegramCreds();
@@ -153,9 +188,11 @@ export async function resetTelegramClient(): Promise<void> {
   if (key) {
     cache.clients?.delete(key);
     cache.connecting?.delete(key);
+    cache.clientUses?.delete(key);
   } else {
     cache.clients?.clear();
     cache.connecting?.clear();
+    cache.clientUses?.clear();
   }
   cache.entities?.clear();
   cache.messages?.clear();
@@ -191,6 +228,12 @@ function createClient(creds: TgCreds): TelegramClient {
     baseLogger: logger,
     autoReconnect: true,
     downloadRetries: 5,
+    // Close pooled download sessions soon after they go idle. Worker isolates
+    // are short-lived; each open session runs a 1s-interval read/write tick
+    // loop (SessionLink) whose cost adds up across streams on one isolate.
+    // The default (300s) keeps dead-weight sockets and timers alive far past
+    // the isolate's useful life.
+    downloadPool: { idleTimeoutMs: 15_000 },
   });
 }
 
@@ -206,23 +249,34 @@ export async function getTelegramClient(): Promise<TelegramClient> {
   const job = (async () => {
     const existing = cache.clients?.get(key);
     if (existing) {
-      if (existing.connected) return existing;
+      // Proactive recycle: a client that has served many streams carries a
+      // battle-worn transport; replace it before workerd's resource limits
+      // start rejecting requests on this isolate.
+      const uses = (cache.clientUses?.get(key) ?? 0) + 1;
+      cache.clientUses?.set(key, uses);
+      if (uses > MAX_CLIENT_USES) {
+        cache.clients?.delete(key);
+        cache.clientUses?.delete(key);
+        void existing.disconnect().catch(() => undefined);
+      } else {
+        if (existing.connected) return existing;
 
-      try {
-        const reconnected = await existing.connect();
-        if (reconnected && existing.connected) return existing;
-      } catch (err) {
-        console.warn(
-          "[nebula] Telegram transport reconnect failed; creating a fresh client:",
-          err instanceof Error ? err.message : String(err)
-        );
-      }
+        try {
+          const reconnected = await existing.connect();
+          if (reconnected && existing.connected) return existing;
+        } catch (err) {
+          console.warn(
+            "[nebula] Telegram transport reconnect failed; creating a fresh client:",
+            err instanceof Error ? err.message : String(err)
+          );
+        }
 
-      cache.clients?.delete(key);
-      try {
-        await existing.disconnect();
-      } catch {
-        // Transport may already be closed.
+        cache.clients?.delete(key);
+        try {
+          await existing.disconnect();
+        } catch {
+          // Transport may already be closed.
+        }
       }
     }
 
@@ -238,6 +292,7 @@ export async function getTelegramClient(): Promise<TelegramClient> {
     }
 
     cache.clients?.set(key, client);
+    cache.clientUses?.set(key, 1);
     return client;
   })();
 

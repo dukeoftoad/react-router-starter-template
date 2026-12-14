@@ -51,6 +51,7 @@ import {
   formatTelegramError,
   getTelegramClient,
   isSessionInvalidatedError,
+  isTransientTransportError,
   resetTelegramClient,
   telegramCache,
   tgCachePrefix,
@@ -120,7 +121,25 @@ async function serve(
 
   let source;
   try {
-    source = await resolveSource(payload);
+    try {
+      source = await resolveSource(payload);
+    } catch (err) {
+      // Wedged transports (an isolate that just served several streams) fail
+      // once with a connection-level error; one retry on a recycled client
+      // resolves it without the video element ever seeing an error.
+      if (
+        err instanceof SourceUnavailableError ||
+        !isTransientTransportError(err)
+      ) {
+        throw err;
+      }
+      console.warn(
+        "[nebula] source resolve failed once, retrying with fresh client:",
+        err instanceof Error ? err.message : String(err)
+      );
+      await resetTelegramClient().catch(() => undefined);
+      source = await resolveSource(payload);
+    }
   } catch (err) {
     if (err instanceof SourceUnavailableError) {
       return json({ error: err.message }, { status: 404 });
