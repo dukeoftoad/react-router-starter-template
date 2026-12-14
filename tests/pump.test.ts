@@ -277,3 +277,62 @@ describe("anySignal", () => {
     expect(combined.aborted).toBe(true);
   });
 });
+
+describe("isolate-safety: late rejections must stay contained", () => {
+  it("does not leak an unhandled rejection when a stalled next() rejects late", async () => {
+    // On Cloudflare Workers an unhandled rejection kills the isolate and every
+    // subsequent request on it starts failing instantly (error 1101). The
+    // stall watchdog abandons a hung source; the abandoned next() then
+    // REJECTS when the child signal abort races in — that rejection lost the
+    // withTimeout race and must be contained, never left unhandled.
+    let rejectNext: ((e: Error) => void) | null = null;
+    const pump = resumableBytes({
+      start: 0,
+      length: 4096,
+      alignment: 4096,
+      stallTimeoutMs: 50,
+      maxRetries: 1,
+      retryBaseDelayMs: 10,
+      open: () => ({
+        next: () =>
+          new Promise<IteratorResult<Uint8Array>>((_, reject) => {
+            rejectNext = reject;
+          }),
+      }) as ByteIterator,
+    });
+    // Consume until the pump exhausts its retry budget and throws.
+    await pump.next().catch(() => undefined);
+    // The abandoned source now rejects (as an aborted transport would).
+    const reject = rejectNext as ((e: Error) => void) | null;
+    reject?.(new Error("aborted"));
+    // Give the stray rejection a chance to surface; vitest fails this test
+    // if it arrives unhandled.
+    await new Promise((r) => setTimeout(r, 60));
+    expect(rejectNext).not.toBeNull();
+  });
+
+  it("resolves a late-rejecting return() after the response cap is reached", async () => {
+    const { iteratorToStream } = await import("@/lib/stream/pipe");
+    const chunks = [new Uint8Array(8), new Uint8Array(8)];
+    let idx = 0;
+    const iter: ByteIterator = {
+      next: async () =>
+        idx < chunks.length
+          ? { value: chunks[idx++], done: false }
+          : { value: undefined, done: true },
+      return: async () => {
+        throw new Error("cleanup rejection after close");
+      },
+    };
+    const stream = iteratorToStream(iter, { capBytes: 16 });
+    const reader = stream.getReader();
+    const received: number[] = [];
+    for (;;) {
+      const res = await reader.read();
+      if (res.done) break;
+      received.push(res.value!.length);
+    }
+    // The full response completes cleanly despite the rejecting cleanup.
+    expect(received).toEqual([8, 8]);
+  });
+});

@@ -91,6 +91,11 @@ function withTimeout<T>(
   const cleanup = () => {
     if (timer) clearTimeout(timer);
   };
+  // A losing promise that rejects LATER (e.g. the pending iter.next() aborted
+  // by abandon() after the stall watchdog already fired) must never surface as
+  // an unhandled rejection — on Workers that kills the whole isolate and every
+  // subsequent request on it starts failing instantly (error 1101).
+  void promise.catch(() => undefined);
   return Promise.race([promise, timeout]).finally(cleanup);
 }
 

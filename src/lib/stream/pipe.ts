@@ -77,7 +77,15 @@ export function iteratorToStream(
             if (opts.signal?.aborted || served >= opts.capBytes) {
               controller.close();
               done = true;
-              await iter.return?.(undefined as never);
+              // Cleanup is best-effort: a source that rejects its return()
+              // (aborted MTProto window, dead transport) must never escape —
+              // an unhandled rejection here kills the whole isolate and every
+              // subsequent request on it starts failing instantly.
+              try {
+                await iter.return?.(undefined as never);
+              } catch {
+                /* ignore cleanup failures after the response completed */
+              }
               return;
             }
             const remaining = opts.capBytes - served;
