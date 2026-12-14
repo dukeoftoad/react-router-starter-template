@@ -1,0 +1,110 @@
+diff --git a/node_modules/cifrante/dist/cifrante.cjs b/node_modules/cifrante/dist/cifrante.cjs
+index cb3b831..772b6f4 100644
+--- a/node_modules/cifrante/dist/cifrante.cjs
++++ b/node_modules/cifrante/dist/cifrante.cjs
+@@ -1220,7 +1220,18 @@ const sha1Sync = /* @__PURE__ */ createSyncHash("sha1", () => new Sha1());
+ const sha1 = /* @__PURE__ */ createHash("sha1", sha1Sync);
+ // src/wasm/module.ts
+ function wasm(...sources) {
++	let eagerModule = null;
++	if (typeof WebAssembly !== "undefined") {
++		for (const source of sources) try {
++			eagerModule = new WebAssembly.Module(decodeBase64(source));
++			break;
++		} catch (error) {
++			globalThis.__cifranteWasmErr = String(error && error.message || error);
++			if (!(error instanceof WebAssembly.CompileError)) throw error;
++		}
++	}
+ 	return lazy(() => {
++		if (eagerModule) return new WebAssembly.Instance(eagerModule).exports;
+ 		if (typeof WebAssembly === "undefined") return;
+ 		for (const source of sources) try {
+ 			const module = new WebAssembly.Module(decodeBase64(source));
+diff --git a/node_modules/cifrante/dist/cifrante.mjs b/node_modules/cifrante/dist/cifrante.mjs
+index 3a175ae..623d60b 100644
+--- a/node_modules/cifrante/dist/cifrante.mjs
++++ b/node_modules/cifrante/dist/cifrante.mjs
+@@ -1216,7 +1216,24 @@ const sha1Sync = /* @__PURE__ */ createSyncHash("sha1", () => new Sha1());
+ const sha1 = /* @__PURE__ */ createHash("sha1", sha1Sync);
+ // src/wasm/module.ts
+ function wasm(...sources) {
++	// workerd (Cloudflare Workers) allows synchronous WebAssembly compilation
++	// ONLY at module scope — inside a request handler new WebAssembly.Module()
++	// throws CompileError, silently degrading every caller to the pure-JS
++	// fallback (~70x slower). This dist is imported at module scope, so the
++	// module is compiled EAGERLY here (allowed) and only instantiated lazily
++	// (instantiation is unrestricted).
++	let eagerModule = null;
++	if (typeof WebAssembly !== "undefined") {
++		for (const source of sources) try {
++			eagerModule = new WebAssembly.Module(decodeBase64(source));
++			break;
++		} catch (error) {
++			globalThis.__cifranteWasmErr = String(error && error.message || error);
++			if (!(error instanceof WebAssembly.CompileError)) throw error;
++		}
++	}
+ 	return lazy(() => {
++		if (eagerModule) return new WebAssembly.Instance(eagerModule).exports;
+ 		if (typeof WebAssembly === "undefined") return;
+ 		for (const source of sources) try {
+ 			const module = new WebAssembly.Module(decodeBase64(source));
+diff --git a/node_modules/cifrante/dist/cifrante.node.cjs b/node_modules/cifrante/dist/cifrante.node.cjs
+index f515ee8..da3ec8c 100644
+--- a/node_modules/cifrante/dist/cifrante.node.cjs
++++ b/node_modules/cifrante/dist/cifrante.node.cjs
+@@ -1561,7 +1561,24 @@ const sha1Sync = /* @__PURE__ */ createSyncHash("sha1", () => new Sha1());
+ const sha1 = /* @__PURE__ */ createHash("sha1", sha1Sync);
+ // src/wasm/module.ts
+ function wasm(...sources) {
++	// workerd (Cloudflare Workers) allows synchronous WebAssembly compilation
++	// ONLY at module scope — inside a request handler new WebAssembly.Module()
++	// throws CompileError, silently degrading every caller to the pure-JS
++	// fallback (~70x slower). This dist is imported at module scope, so the
++	// module is compiled EAGERLY here (allowed) and only instantiated lazily
++	// (instantiation is unrestricted).
++	let eagerModule = null;
++	if (typeof WebAssembly !== "undefined") {
++		for (const source of sources) try {
++			eagerModule = new WebAssembly.Module(decodeBase64(source));
++			break;
++		} catch (error) {
++			globalThis.__cifranteWasmErr = String(error && error.message || error);
++			if (!(error instanceof WebAssembly.CompileError)) throw error;
++		}
++	}
+ 	return lazy(() => {
++		if (eagerModule) return new WebAssembly.Instance(eagerModule).exports;
+ 		if (typeof WebAssembly === "undefined") return;
+ 		for (const source of sources) try {
+ 			const module = new WebAssembly.Module(decodeBase64(source));
+diff --git a/node_modules/cifrante/dist/cifrante.node.mjs b/node_modules/cifrante/dist/cifrante.node.mjs
+index 6361587..db773c2 100644
+--- a/node_modules/cifrante/dist/cifrante.node.mjs
++++ b/node_modules/cifrante/dist/cifrante.node.mjs
+@@ -1535,7 +1535,24 @@ const sha1Sync = /* @__PURE__ */ createSyncHash("sha1", () => new Sha1());
+ const sha1 = /* @__PURE__ */ createHash$1("sha1", sha1Sync);
+ // src/wasm/module.ts
+ function wasm(...sources) {
++	// workerd (Cloudflare Workers) allows synchronous WebAssembly compilation
++	// ONLY at module scope — inside a request handler new WebAssembly.Module()
++	// throws CompileError, silently degrading every caller to the pure-JS
++	// fallback (~70x slower). This dist is imported at module scope, so the
++	// module is compiled EAGERLY here (allowed) and only instantiated lazily
++	// (instantiation is unrestricted).
++	let eagerModule = null;
++	if (typeof WebAssembly !== "undefined") {
++		for (const source of sources) try {
++			eagerModule = new WebAssembly.Module(decodeBase64(source));
++			break;
++		} catch (error) {
++			globalThis.__cifranteWasmErr = String(error && error.message || error);
++			if (!(error instanceof WebAssembly.CompileError)) throw error;
++		}
++	}
+ 	return lazy(() => {
++		if (eagerModule) return new WebAssembly.Instance(eagerModule).exports;
+ 		if (typeof WebAssembly === "undefined") return;
+ 		for (const source of sources) try {
+ 			const module = new WebAssembly.Module(decodeBase64(source));
