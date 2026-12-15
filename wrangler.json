@@ -4,7 +4,8 @@
 	"main": ".open-next/worker.js",
 	"compatibility_date": "2025-10-08",
 	"compatibility_flags": [
-		"nodejs_compat"
+		"nodejs_compat",
+		"handle_cross_request_promise_resolution"
 	],
 	"observability": {
 		"enabled": true
