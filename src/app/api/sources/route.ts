@@ -8,6 +8,8 @@ import { getChannelsAsync, getTelegramSearchBotAsync } from "@/lib/settings";
 import { findMovieSources } from "@/lib/telegram/discovery";
 import { debugBotSearchReply, searchWithTelegramBot } from "@/lib/telegram/bot-search";
 import {
+  cachePut,
+  CACHE_LIMITS,
   formatTelegramError,
   isSessionInvalidatedError,
   resetTelegramClient,
@@ -131,7 +133,7 @@ export async function GET(req: Request) {
     : uniqueErrors.length ? uniqueErrors.slice(0, 2).join("; ") : "No matching video found.";
 
   if (uniqueSources.length > 0 && uniqueErrors.length === 0) {
-    cache.sources?.set(cacheKey, { sources: uniqueSources, note, exp: Date.now() + SOURCES_TTL_MS });
+    cachePut(cache.sources, cacheKey, { sources: uniqueSources, note, exp: Date.now() + SOURCES_TTL_MS }, CACHE_LIMITS.sources);
   }
 
   return json({ sources: uniqueSources, note });

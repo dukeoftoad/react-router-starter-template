@@ -37,7 +37,41 @@ interface CachedSources {
 // served several streams can develop a degraded transport (CPU-throttled
 // SessionLink tick loop, wedged socket) that fails with workerd resource
 // errors; recycling proactively hands each later request a fresh connection.
-const MAX_CLIENT_USES = 8;
+const MAX_CLIENT_USES = 5;
+
+/**
+ * Bounds a cache so a long-lived isolate cannot grow past its memory ceiling
+ * (crossing it kills the isolate with Cloudflare 1102 and every later request
+ * it serves). Evicts expired entries first, then the oldest.
+ */
+function boundCache<T extends { exp: number }>(map: Map<string, T> | undefined, max: number): void {
+  if (!map) return;
+  if (map.size <= max) return;
+  const now = Date.now();
+  for (const [key, value] of map) {
+    if (map.size <= max) break;
+    if (value.exp <= now) map.delete(key);
+  }
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+/** Bounds a cache after a set — exported for every cache writer. */
+export function cachePut<T extends { exp: number }>(map: Map<string, T> | undefined, key: string, value: T, max: number): void {
+  if (!map) return;
+  map.set(key, value);
+  boundCache(map, max);
+}
+/** Cache ceilings (entries). Small on purpose: isolate memory is the hard wall. */
+export const CACHE_LIMITS = {
+  entities: 30,
+  messages: 60,
+  sources: 20,
+  mkvHeaders: 6,
+} as const;
 
 interface Cache {
   clients?: Map<string, TelegramClient>;

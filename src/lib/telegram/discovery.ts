@@ -12,6 +12,8 @@ import type { MediaSource } from "@/lib/types";
 import { signToken } from "@/lib/stream/tokens";
 import { parseFileName, titleMatchScore, yearBonus } from "@/lib/normalize";
 import {
+  cachePut,
+  CACHE_LIMITS,
   formatTelegramError,
   getTelegramClient,
   isSessionInvalidatedError,
@@ -52,7 +54,7 @@ export async function getEntity(channelRef: string): Promise<unknown> {
   const entity = await client.getEntity(
     /^-?\d+$/.test(channelRef) ? bigInt(channelRef) : channelRef.replace(/^@/, "")
   );
-  cache.entities?.set(key, { entity, exp: Date.now() + ENTITY_TTL_MS });
+  cachePut(cache.entities, key, { entity, exp: Date.now() + ENTITY_TTL_MS }, CACHE_LIMITS.entities);
   return entity;
 }
 

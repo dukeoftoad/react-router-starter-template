@@ -3,7 +3,7 @@
  */
 import { Api } from "teleproto";
 import type { StreamPayload } from "@/lib/stream/tokens";
-import { getTelegramClient, telegramCache, tgCachePrefix } from "@/lib/telegram/client";
+import { cachePut, CACHE_LIMITS, getTelegramClient, telegramCache, tgCachePrefix } from "@/lib/telegram/client";
 import { getEntity } from "@/lib/telegram/discovery";
 const MESSAGE_TTL_MS = 10 * 60 * 1000;
 export interface ResolvedSource {
@@ -28,7 +28,7 @@ export async function resolveSource(payload: StreamPayload): Promise<ResolvedSou
     const messages = await client.getMessages(entity, { ids: [payload.msg] });
     const m = messages[0];
     if (!m || !(m instanceof Api.Message)) throw new SourceUnavailableError("Message not found in Telegram chat");
-    cache.messages?.set(cacheKey, { message: m, exp: Date.now() + MESSAGE_TTL_MS });
+    cachePut(cache.messages, cacheKey, { message: m, exp: Date.now() + MESSAGE_TTL_MS }, CACHE_LIMITS.messages);
     message = m;
   }
   const media = message.media;

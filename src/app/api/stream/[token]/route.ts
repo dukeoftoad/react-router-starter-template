@@ -48,6 +48,8 @@ import {
 } from "@/lib/stream/mp4";
 import { resolveSource, SourceUnavailableError } from "@/lib/telegram/resolve";
 import {
+  cachePut,
+  CACHE_LIMITS,
   formatTelegramError,
   getTelegramClient,
   isSessionInvalidatedError,
@@ -88,6 +90,22 @@ function baseHeaders(total: number, mime: string): Record<string, string> {
 const AUDIO_PATCH_TTL_MS = 10 * 60 * 1000;
 const AUDIO_PATCH_NEG_TTL_MS = 2 * 60 * 1000;
 const audioPatchCache = new Map<string, { exp: number; patches: BytePatch[] | null }>();
+// Worker isolates have a hard 128 MB memory ceiling; crossing it kills the
+// isolate with Cloudflare 1102 and EVERY later request it serves (browsers
+// hold keep-alive connections, so a poisoned isolate keeps failing the same
+// visitor). Bound every in-memory cache and cap the largest transient buffer
+// (the MP4 moov snapshot) so a stream can never push an isolate over.
+const AUDIO_PATCH_CACHE_MAX = 16;
+function evictAudioPatchCache(): void {
+  while (audioPatchCache.size > AUDIO_PATCH_CACHE_MAX) {
+    const oldest = audioPatchCache.keys().next().value;
+    if (oldest === undefined) break;
+    audioPatchCache.delete(oldest);
+  }
+}
+// Covers virtually every real moov (typically < 2 MB); bigger boxes skip the
+// audio rewrite and stream untouched instead of risking the isolate.
+const MOOV_SNAPSHOT_MAX = 8 * 1024 * 1024;
 
 export async function GET(
   req: NextRequest,
@@ -230,11 +248,11 @@ async function serve(
           return json({ error: "Could not locate MKV header boundary." }, { status: 422 });
         }
         hdrEnd = foundEnd;
-        tgCache.mkvHeaders?.set(mkvKey, {
+        cachePut(tgCache.mkvHeaders, mkvKey, {
           hdrEnd,
           buf: patchSegmentSizeUnknown(hdrBuf.subarray(0, hdrEnd)),
           exp: Date.now() + 10 * 60 * 1000,
-        });
+        }, CACHE_LIMITS.mkvHeaders);
       }
 
       if (targetSec <= 1) {
@@ -357,7 +375,7 @@ async function serve(
       const headAudio = parseMp4AudioTracks(head, null);
       if (headAudio.length === 0) {
         const moov = locateTopLevelMoov(head);
-        if (moov && moov.start + moov.size > head.length && moov.size <= 24 * 1024 * 1024) {
+        if (moov && moov.start + moov.size > head.length && moov.size <= MOOV_SNAPSHOT_MAX) {
           head = await fetchBytes(client, 0, moov.start + moov.size);
         }
       }
@@ -369,7 +387,7 @@ async function serve(
         if (!res) {
           // A moov larger than the tail snapshot — refetch its exact size.
           const tmoov = locateTopLevelMoov(tail);
-          if (tmoov && tmoov.start + tmoov.size > tail.length && tmoov.size <= 24 * 1024 * 1024) {
+          if (tmoov && tmoov.start + tmoov.size > tail.length && tmoov.size <= MOOV_SNAPSHOT_MAX) {
             const bigTail = await fetchBytes(client, source.total - tmoov.size, source.total);
             res = buildMp4AudioTrackPatches(head, bigTail, source.total, keep);
           }
@@ -382,6 +400,7 @@ async function serve(
       exp: Date.now() + (patches ? AUDIO_PATCH_TTL_MS : AUDIO_PATCH_NEG_TTL_MS),
       patches,
     });
+    evictAudioPatchCache();
     return patches;
   };
 
