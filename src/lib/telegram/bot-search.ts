@@ -299,11 +299,23 @@ function selectionsFromMessage(message: Api.Message, bot: string): MediaSource[]
 async function recentIncoming(
   client: Awaited<ReturnType<typeof getTelegramClient>>,
   entity: unknown,
-  afterId: number
+  afterId: number,
+  editedAfter?: Date
 ): Promise<Api.Message[]> {
   const items = await client.getMessages(entity as Parameters<typeof client.getMessages>[0], { limit: 50 });
   return items
-    .filter((item): item is Api.Message => item instanceof Api.Message && !item.out && item.id >= afterId)
+    .filter((item): item is Api.Message => {
+      if (!(item instanceof Api.Message) || item.out) return false;
+      // New replies after our query…
+      if (item.id >= afterId) return true;
+      // …and OLD messages the bot EDITED after we asked. Several search bots
+      // answer a repeated query by editing their previous result message in
+      // place instead of posting a new one — without this the search sees
+      // nothing for any query the account has run recently.
+      // (teleproto exposes date/editDate as epoch SECONDS numbers.)
+      if (editedAfter && item.editDate && item.editDate * 1000 > editedAfter.getTime()) return true;
+      return false;
+    })
     .sort((a, b) => a.id - b.id);
 }
 
@@ -315,20 +327,34 @@ export async function searchWithTelegramBot(title: string): Promise<MediaSource[
   const client = await getTelegramClient();
   const entity = await getEntity(bot);
   const sent = await client.sendMessage(entity as Parameters<typeof client.sendMessage>[0], { message: title });
+  const sentAt = new Date();
   const deadline = Date.now() + SEARCH_WAIT_MS;
   const results = new Map<string, MediaSource>();
   let quietUntil = 0;
+  // Last text-only bot reply — anti-spam / cooldown notices surface here so a
+  // "no results" answer is never opaque again.
+  let botNotice = "";
 
   while (Date.now() < deadline) {
-    const messages = await recentIncoming(client, entity, sent.id);
+    const messages = await recentIncoming(client, entity, sent.id, sentAt);
     for (const message of messages) {
+      let usable = false;
       const doc = extractDocument(message);
       if (doc) {
         const source = sourceFor(bot, doc);
         results.set("document:" + doc.messageId, source);
+        usable = true;
       }
-      for (const source of selectionsFromMessage(message, bot)) {
+      const selections = selectionsFromMessage(message, bot);
+      for (const source of selections) {
         results.set(source.token, source);
+      }
+      if (selections.length > 0) usable = true;
+      // Track text-only replies — anti-spam / cooldown notices surface in the
+      // error so a "no results" answer is never opaque again.
+      const text = (message.text ?? "").trim();
+      if (!usable && text) {
+        botNotice = text.length > 140 ? text.slice(0, 140) + "…" : text;
       }
     }
 
@@ -342,7 +368,86 @@ export async function searchWithTelegramBot(title: string): Promise<MediaSource[
   }
 
   if (results.size > 0) return [...results.values()].slice(0, 20);
+  if (botNotice) {
+    throw new Error(
+      "The Telegram search bot replied without results: “" + botNotice + "”. " +
+        "Wait a moment and search again — bots often rate-limit rapid requests."
+    );
+  }
   throw new Error("The Telegram search bot did not return a video or selectable result. Check its username and that your Telegram account has started it.");
+}
+
+/* ---------------- bot reply diagnostics (PIN-gated ?debug=1) ---------------- */
+
+export interface BotSearchDebugEntry {
+  id: number;
+  /** After our query message — i.e. a NEW reply. */
+  after: boolean;
+  /** Edited after our query was sent — a repeat-query result edit. */
+  editedAfterQuery: boolean;
+  date: string | null;
+  editDate: string | null;
+  text: string;
+  buttons: string[];
+  selections: number;
+}
+
+export interface BotSearchDebugSnapshot {
+  query: string;
+  sentId: number;
+  windowMs: number;
+  sourcesFound: number;
+  messages: BotSearchDebugEntry[];
+}
+
+/**
+ * Sends the query and records EVERYTHING the bot shows in the reply window —
+ * new messages, edits of old results, plain texts and every button label —
+ * so a mismatched bot flow can be diagnosed from the API instead of guesses.
+ */
+export async function debugBotSearchReply(title: string): Promise<BotSearchDebugSnapshot> {
+  const configuredBot = await getTelegramSearchBotAsync();
+  if (!configuredBot) throw new Error("No search bot configured.");
+  const bot = configuredBot.replace(/^@/, "");
+  const client = await getTelegramClient();
+  const entity = await getEntity(bot);
+  const sent = await client.sendMessage(entity as Parameters<typeof client.sendMessage>[0], { message: title });
+  const sentAt = new Date();
+  const windowMs = 36_000;
+  const deadline = Date.now() + windowMs;
+
+  const byId = new Map<number, BotSearchDebugEntry>();
+
+  while (Date.now() < deadline) {
+    const items = await client.getMessages(entity as Parameters<typeof client.getMessages>[0], { limit: 50 });
+    for (const item of items) {
+      if (!(item instanceof Api.Message) || item.out) continue;
+      const markup = (item as unknown as { replyMarkup?: { rows?: Array<{ buttons?: Array<{ text?: string }> }> } }).replyMarkup;
+      const buttons = (markup?.rows ?? []).flatMap((row) => (row.buttons ?? []).map((b) => b.text ?? "")).filter(Boolean);
+      const selections = selectionsFromMessage(item, bot).length;
+      const entry: BotSearchDebugEntry = {
+        id: item.id,
+        after: item.id >= sent.id,
+        editedAfterQuery: Boolean(item.editDate && item.editDate * 1000 > sentAt.getTime()),
+        date: item.date ? new Date(item.date * 1000).toISOString() : null,
+        editDate: item.editDate ? new Date(item.editDate * 1000).toISOString() : null,
+        text: (item.text ?? "").slice(0, 160),
+        buttons,
+        selections,
+      };
+      byId.set(item.id, entry);
+    }
+    await delay(2_000);
+  }
+
+  const messages = [...byId.values()].sort((a, b) => b.id - a.id).slice(0, 25);
+  return {
+    query: title,
+    sentId: sent.id,
+    windowMs,
+    sourcesFound: messages.reduce((acc, m) => acc + m.selections, 0),
+    messages,
+  };
 }
 
 function documentKey(message: Api.Message): string | null {

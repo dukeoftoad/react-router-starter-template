@@ -6,7 +6,7 @@ export { corsOptions as OPTIONS } from "@/lib/api";
 import { withRequestConfig, requestDemoMode, requestTelegramConfigured } from "@/lib/reqctx";
 import { getChannelsAsync, getTelegramSearchBotAsync } from "@/lib/settings";
 import { findMovieSources } from "@/lib/telegram/discovery";
-import { searchWithTelegramBot } from "@/lib/telegram/bot-search";
+import { debugBotSearchReply, searchWithTelegramBot } from "@/lib/telegram/bot-search";
 import {
   formatTelegramError,
   isSessionInvalidatedError,
@@ -61,6 +61,20 @@ export async function GET(req: Request) {
   const [channels, searchBot] = await Promise.all([getChannelsAsync(), getTelegramSearchBotAsync()]);
   if (channels.length === 0 && !searchBot) {
     return json({ sources: [], note: "No Telegram sources configured. Add channels or configure a Telegram search bot in Settings." });
+  }
+
+  // ?debug=1: return a verbatim snapshot of the bot's reply window instead of
+  // sources — diagnoses bot-flow mismatches (edits of old results, anti-spam
+  // texts, slow pagination) from the API instead of guesswork.
+  if (url.searchParams.get("debug") === "1") {
+    const botQuery = year ? `${title} ${year}` : title;
+    try {
+      const snapshot = await withTelegramLock(() => debugBotSearchReply(botQuery));
+      return json({ debug: snapshot });
+    } catch (err) {
+      if (isSessionInvalidatedError(err)) await resetTelegramClient();
+      return json({ debug: null, error: formatTelegramError(err) }, { status: 502 });
+    }
   }
 
   const { sources, errors } = await withTelegramLock(async () => {

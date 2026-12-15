@@ -839,13 +839,26 @@ export function Player({
     if (s.kind === "bot-result") {
       setSelectingSource(true);
       try {
-        const res = await apiFetch("/api/telegram/select", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ token: s.token }),
-        });
-        const body = (await res.json().catch(() => ({}))) as { source?: MediaSource; error?: string };
-        if (!res.ok || !body.source) throw new Error(body.error ?? "The Telegram bot did not return a playable file. (HTTP " + res.status + ")");
+        // Worker isolates occasionally fail a request outright (Cloudflare
+        // returns a bare 500/502/503 with no JSON body). Retrying here gives
+        // the next attempt a healthy isolate — the failure never reaches the
+        // user as "the bot did not return a playable file".
+        let body: { source?: MediaSource; error?: string } = {};
+        let lastStatus = 0;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (attempt > 0) await new Promise((r) => setTimeout(r, 900 * attempt));
+          const res = await apiFetch("/api/telegram/select", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ token: s.token }),
+          });
+          lastStatus = res.status;
+          body = (await res.json().catch(() => ({}))) as { source?: MediaSource; error?: string };
+          if (res.ok && body.source) break;
+          // A bot-side answer (readable error) is final — do not retry it.
+          if (body.error) break;
+        }
+        if (!body.source) throw new Error(body.error ?? "The Telegram bot did not return a playable file. (HTTP " + lastStatus + ")");
         playable = body.source;
       } catch (err) {
         setSelectSourceError(err instanceof Error ? err.message : "Could not retrieve the selected Telegram file.");
