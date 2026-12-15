@@ -1013,8 +1013,15 @@ export function Player({
           // MediaError codes: 0 unknown, 1 aborted, 2 network, 3 decode,
           // 4 src-not-supported. Only transient classes can be fixed by a
           // reconnect; decode/codec errors surface the overlay immediately.
+          // Chrome reports an HTTP failure on the src (the stream route's
+          // occasional first-request isolate crash) as code 4, not 2 — when
+          // NOTHING has been decoded yet (no video dimensions, no time), a
+          // code 4 is the server hiccup, not an unsupported codec, and a
+          // reconnect gets real bytes. A code 4 after decoding started is a
+          // genuine codec problem and stays fatal.
           const code = v.error?.code ?? 0;
-          const transient = code === 0 || code === 1 || code === 2;
+          const neverDecoded = v.videoWidth === 0 && v.videoHeight === 0 && v.currentTime === 0;
+          const transient = code === 0 || code === 1 || code === 2 || (code === 4 && neverDecoded);
           if (transient && autoRetriesRef.current < MAX_AUTO_RETRIES) {
             reconnectStream(v.currentTime, "Reconnecting stream…");
             return;
