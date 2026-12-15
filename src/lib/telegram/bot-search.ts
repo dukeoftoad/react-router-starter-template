@@ -25,7 +25,7 @@ const FILE_POLL_LIMIT = 12;
 // video (catalog lookup, copy) before sending it. Give that flow a longer
 // window and a slower cadence: 75s / 3.2s ≈ 23 polls + the fixed steps stays
 // safely under the 50-subrequest free-plan cap.
-const FILE_WAIT_START_MS = 75_000;
+const FILE_WAIT_START_MS = 45_000;
 const FILE_POLL_START_MS = 3_200;
 const RESULT_TTL_SEC = 5 * 60;
 
@@ -40,14 +40,27 @@ interface BotSelection {
   startParam?: string;
   label: string;
   sizeBytes: number;
+  /** Epoch SECONDS: first selection attempt started at/after this — used by
+   * resumed (pending) selections so a file delivered by an earlier attempt
+   * still counts as the answer. */
+  since?: number;
   exp: number;
+}
+
+/** Select wait exceeded without a file; carries the step trace for the UI. */
+export class BotFileTimeoutError extends Error {
+  constructor(message: string, readonly trace: string) {
+    super(message);
+    this.name = "BotFileTimeoutError";
+  }
 }
 interface BotButtonAction { text: string; data?: Buffer; startLink?: BotStartLink; }
 interface BotDocument { messageId: number; name: string; size: number; mime: string; height: number | null; }
 function delay(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
 function encode(value: Buffer | Uint8Array | string): string { return Buffer.from(value).toString("base64url"); }
 
-function signSelection(payload: Omit<BotSelection, "v" | "exp">): string {
+// Exported for tests: token round-trips (sign → verify → pending re-sign).
+export function signSelection(payload: Omit<BotSelection, "v" | "exp">): string {
   const body = encode(JSON.stringify({ v: 1, ...payload, exp: Math.floor(Date.now() / 1000) + RESULT_TTL_SEC }));
   const signature = crypto.createHmac("sha256", appSecret()).update(body).digest("base64url");
   return body + "." + signature;
@@ -89,7 +102,8 @@ function parseBotStartLink(raw: unknown): BotStartLink | null {
   }
 }
 
-function verifySelection(token: string): BotSelection | null {
+// Exported for tests: token round-trips (sign → verify → pending re-sign).
+export function verifySelection(token: string): BotSelection | null {
   const dot = token.lastIndexOf(".");
   if (dot < 1) return null;
   const body = token.slice(0, dot);
@@ -413,6 +427,7 @@ export async function debugBotSearchReply(title: string): Promise<BotSearchDebug
   const entity = await getEntity(bot);
   const sent = await client.sendMessage(entity as Parameters<typeof client.sendMessage>[0], { message: title });
   const sentAt = new Date();
+  const sentId = Number((sent as unknown as { id?: unknown })?.id ?? 0);
   const windowMs = 36_000;
   const deadline = Date.now() + windowMs;
 
@@ -422,20 +437,31 @@ export async function debugBotSearchReply(title: string): Promise<BotSearchDebug
     const items = await client.getMessages(entity as Parameters<typeof client.getMessages>[0], { limit: 50 });
     for (const item of items) {
       if (!(item instanceof Api.Message) || item.out) continue;
-      const markup = (item as unknown as { replyMarkup?: { rows?: Array<{ buttons?: Array<{ text?: string }> }> } }).replyMarkup;
-      const buttons = (markup?.rows ?? []).flatMap((row) => (row.buttons ?? []).map((b) => b.text ?? "")).filter(Boolean);
-      const selections = selectionsFromMessage(item, bot).length;
-      const entry: BotSearchDebugEntry = {
-        id: item.id,
-        after: item.id >= sent.id,
-        editedAfterQuery: Boolean(item.editDate && item.editDate * 1000 > sentAt.getTime()),
-        date: item.date ? new Date(item.date * 1000).toISOString() : null,
-        editDate: item.editDate ? new Date(item.editDate * 1000).toISOString() : null,
-        text: (item.text ?? "").slice(0, 160),
-        buttons,
-        selections,
-      };
-      byId.set(item.id, entry);
+      try {
+        const markup = (item as unknown as { replyMarkup?: { rows?: Array<{ buttons?: Array<{ text?: string }> }> } }).replyMarkup;
+        const buttons = (markup?.rows ?? []).flatMap((row) => (row.buttons ?? []).map((b) => b.text ?? "")).filter(Boolean);
+        const selections = selectionsFromMessage(item, bot).length;
+        // teleproto exposes date fields as epoch-seconds numbers, but guard
+        // anyway: a malformed value must never turn the snapshot request into
+        // an uncaught exception.
+        const epoch = (v: unknown): string | null => {
+          const n = Number(v);
+          return Number.isFinite(n) && n > 0 ? new Date(n * 1000).toISOString() : null;
+        };
+        const entry: BotSearchDebugEntry = {
+          id: Number(item.id),
+          after: Number(item.id) >= sentId,
+          editedAfterQuery: Boolean(item.editDate && Number(item.editDate) * 1000 > sentAt.getTime()),
+          date: epoch(item.date),
+          editDate: epoch(item.editDate),
+          text: (item.text ?? "").slice(0, 160),
+          buttons,
+          selections,
+        };
+        byId.set(entry.id, entry);
+      } catch {
+        // Skip malformed messages — the snapshot stays best-effort.
+      }
     }
     await delay(2_000);
   }
@@ -443,7 +469,7 @@ export async function debugBotSearchReply(title: string): Promise<BotSearchDebug
   const messages = [...byId.values()].sort((a, b) => b.id - a.id).slice(0, 25);
   return {
     query: title,
-    sentId: sent.id,
+    sentId,
     windowMs,
     sourcesFound: messages.reduce((acc, m) => acc + m.selections, 0),
     messages,
@@ -458,10 +484,14 @@ function documentKey(message: Api.Message): string | null {
   return message.id + ":" + documentId;
 }
 
-function documentKeysFromMessages(messages: unknown[]): Set<string> {
+function documentKeysFromMessages(messages: unknown[], sinceSec?: number): Set<string> {
   const keys = new Set<string>();
   for (const item of messages) {
     if (!(item instanceof Api.Message)) continue;
+    // When resuming a pending selection, messages delivered AFTER the first
+    // attempt began are the answer, not pre-existing files — exclude them so
+    // the "is this document new?" check still passes.
+    if (sinceSec && item.date && item.date >= sinceSec) continue;
     const key = documentKey(item);
     if (key) keys.add(key);
   }
@@ -470,10 +500,11 @@ function documentKeysFromMessages(messages: unknown[]): Set<string> {
 
 async function existingDocumentKeys(
   client: Awaited<ReturnType<typeof getTelegramClient>>,
-  entity: unknown
+  entity: unknown,
+  sinceSec?: number
 ): Promise<Set<string>> {
   const messages = await client.getMessages(entity as Parameters<typeof client.getMessages>[0], { limit: 50 });
-  return documentKeysFromMessages(messages);
+  return documentKeysFromMessages(messages, sinceSec);
 }
 
 /** Performs Telegram's native deep-link Start action, including its start parameter. */
@@ -505,11 +536,16 @@ async function startBotFromLink(
 export async function selectTelegramBotResult(token: string): Promise<MediaSource> {
   const selection = verifySelection(token);
   if (!selection) throw new Error("This search result expired. Search for the movie again.");
+  // Resume mode: this token is a pending continuation — the first attempt
+  // already pressed the bot's buttons, so any file delivered since it started
+  // is the answer even if it predates this request.
+  const resuming = typeof selection.since === "number" && selection.since > 0;
+  const sinceSec = resuming ? selection.since : undefined;
   const client = await getTelegramClient();
 
   // Step trace for diagnostics: surfaced in the timeout error so a failing
   // bot workflow can be pinpointed without server log access.
-  const trace: string[] = [`click:${selection.action}@${selection.bot}`];
+  const trace: string[] = [resuming ? `resume@${selection.bot}` : `click:${selection.action}@${selection.bot}`];
   const startedAt = Date.now();
 
   let activeBot = selection.bot;
@@ -518,7 +554,7 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
     entity as Parameters<typeof client.getMessages>[0],
     { limit: 50 }
   );
-  let existingDocuments = documentKeysFromMessages(beforeSelection);
+  let existingDocuments = documentKeysFromMessages(beforeSelection, sinceSec);
   trace.push(`dialog:${existingDocuments.size} known files`);
   const originalResultMessage = beforeSelection.find(
     (item): item is Api.Message => item instanceof Api.Message && item.id === selection.messageId
@@ -552,6 +588,9 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
 
   // Once a Start/deep-link step engages, the file bot usually has to PREPARE
   // the video first — wait longer and poll slower in that mode.
+  // workers.dev requests are hard-killed around 60s, so each attempt keeps a
+  // ~15s headroom under that; slow bots are handled by the client polling the
+  // pending token (each attempt re-signs with `since`), not by one long wait.
   let startedFlow = startLink != null;
   let deadline = Date.now() + (startLink ? FILE_WAIT_START_MS : FILE_WAIT_MS);
   const extendForStart = () => {
@@ -565,7 +604,7 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
     activeBot = startLink.bot;
     entity = await getEntity(activeBot);
     // Snapshot the destination chat before pressing Start, so old files are ignored.
-    existingDocuments = await existingDocumentKeys(client, entity);
+    existingDocuments = await existingDocumentKeys(client, entity, sinceSec);
     await startBotFromLink(client, startLink, entity);
     trace.push(`start→${activeBot}`);
   }
@@ -607,7 +646,7 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
           activeBot = startLink.bot;
           extendForStart();
           entity = await getEntity(activeBot);
-          existingDocuments = await existingDocumentKeys(client, entity);
+          existingDocuments = await existingDocumentKeys(client, entity, sinceSec);
           await startBotFromLink(client, startLink, entity);
           trace.push(`followup→start:${activeBot}`);
           break;
@@ -629,9 +668,19 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
     await delay(startedFlow ? FILE_POLL_START_MS : FILE_POLL_MS);
   }
 
-  throw new Error(
+  throw new BotFileTimeoutError(
     "The bot did not send a new video after the selection and Start steps. " +
       "The bot may require another confirmation or may have returned an unsupported link. " +
-      `(steps: ${trace.join(" → ")}, waited ${Math.round((Date.now() - startedAt) / 1000)}s)`
+      `(steps: ${trace.join(" → ")}, waited ${Math.round((Date.now() - startedAt) / 1000)}s)`,
+    trace.join(" → ")
   );
+}
+
+/** Re-signs a verified selection as a pending resume token, stamping `since`
+ * (epoch seconds of the FIRST attempt) so resumed snapshots stay correct. */
+export function pendingSelectionToken(token: string): string | null {
+  const selection = verifySelection(token);
+  if (!selection) return null;
+  const since = selection.since ?? Math.floor(Date.now() / 1000);
+  return signSelection({ ...selection, since });
 }

@@ -66,7 +66,11 @@ export async function GET(req: Request) {
   // ?debug=1: return a verbatim snapshot of the bot's reply window instead of
   // sources — diagnoses bot-flow mismatches (edits of old results, anti-spam
   // texts, slow pagination) from the API instead of guesswork.
-  if (url.searchParams.get("debug") === "1") {
+  // ?debug=ping: no Telegram calls at all — proves the branch and JSON
+  // serialization work when a full snapshot misbehaves.
+  const debugParam = url.searchParams.get("debug");
+  if (debugParam) {
+    if (debugParam === "ping") return json({ debug: "ping", query: title });
     const botQuery = year ? `${title} ${year}` : title;
     try {
       const snapshot = await withTelegramLock(() => debugBotSearchReply(botQuery));

@@ -839,24 +839,29 @@ export function Player({
     if (s.kind === "bot-result") {
       setSelectingSource(true);
       try {
-        // Worker isolates occasionally fail a request outright (Cloudflare
-        // returns a bare 500/502/503 with no JSON body). Retrying here gives
-        // the next attempt a healthy isolate — the failure never reaches the
-        // user as "the bot did not return a playable file".
-        let body: { source?: MediaSource; error?: string } = {};
+        // Round loop: pending continuations give slow bots minutes of wall
+        // time across several short server requests (each server attempt is
+        // capped well under the platform's ~60s ceiling); bare 5xx responses
+        // (no JSON body) are isolate hiccups worth one retry; a readable
+        // bot-side error is final.
+        let body: { source?: MediaSource; error?: string; pending?: boolean; token?: string } = {};
         let lastStatus = 0;
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          if (attempt > 0) await new Promise((r) => setTimeout(r, 900 * attempt));
+        let selectToken = s.token;
+        for (let round = 0; round < 6; round += 1) {
           const res = await apiFetch("/api/telegram/select", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ token: s.token }),
+            body: JSON.stringify({ token: selectToken }),
           });
           lastStatus = res.status;
-          body = (await res.json().catch(() => ({}))) as { source?: MediaSource; error?: string };
+          body = (await res.json().catch(() => ({}))) as { source?: MediaSource; error?: string; pending?: boolean; token?: string };
           if (res.ok && body.source) break;
-          // A bot-side answer (readable error) is final — do not retry it.
+          if (res.ok && body.pending && body.token) {
+            selectToken = body.token;
+            continue;
+          }
           if (body.error) break;
+          if (round < 5) await new Promise((r) => setTimeout(r, 900 + 900 * round));
         }
         if (!body.source) throw new Error(body.error ?? "The Telegram bot did not return a playable file. (HTTP " + lastStatus + ")");
         playable = body.source;

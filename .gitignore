@@ -47,3 +47,4 @@ cloudflare-worker/.dev.vars
 /.open-next
 /.wrangler
 /.dev.vars
+core

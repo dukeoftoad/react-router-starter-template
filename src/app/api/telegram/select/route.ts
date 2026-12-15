@@ -1,7 +1,7 @@
 import { json, guard } from "@/lib/api";
 export { corsOptions as OPTIONS } from "@/lib/api";
 import { withRequestConfig, requestTelegramConfigured } from "@/lib/reqctx";
-import { selectTelegramBotResult } from "@/lib/telegram/bot-search";
+import { BotFileTimeoutError, pendingSelectionToken, selectTelegramBotResult } from "@/lib/telegram/bot-search";
 import {
   formatTelegramError,
   isSessionInvalidatedError,
@@ -47,6 +47,15 @@ export async function POST(req: Request) {
       if (isSessionInvalidatedError(error)) {
         await resetTelegramClient();
         return json({ error: formatTelegramError(error) }, { status: 502 });
+      }
+      // The wait budget ran out before the bot delivered the file. Return a
+      // pending continuation instead of an error: the client re-requests with
+      // the re-signed token (stamped `since`), so slow bots get minutes of
+      // wall time across several short requests instead of one request that
+      // gets hard-killed at the platform's ~60s ceiling (raw 500).
+      if (error instanceof BotFileTimeoutError) {
+        const token = pendingSelectionToken(body.token!);
+        if (token) return json({ pending: true, token, trace: error.trace });
       }
       if (!isTransientTransportError(error) || attempt === SELECT_RETRIES) break;
       console.warn(
