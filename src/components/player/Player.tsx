@@ -31,7 +31,7 @@ const SPEED_STEPS = [0.75, 1, 1.25, 1.5, 2];
 const STALL_RECONNECT_MS = 12_000;
 const STALL_CHECK_MS = 2_000;
 /** Auto-reconnect budget for stalls / premature ends / network errors. */
-const MAX_AUTO_RETRIES = 4;
+const MAX_AUTO_RETRIES = 8;
 
 type AudioTrackLike = {
   label?: string;
@@ -237,7 +237,13 @@ export function Player({
     osdTimer.current = setTimeout(() => setOsd(null), 1300);
   }, []);
 
-  /** Force a full stream reconnect, resuming at the current position. */
+  /** Force a full stream reconnect, resuming at the current position.
+   * Backoff before re-keying: the stream route occasionally lands on an
+   * isolate Cloudflare is about to recycle (1101/1102/503) — retrying
+   * instantly just dies on the same poisoned instance, while a short,
+   * growing delay lets workerd rotate it and the next attempt gets real
+   * bytes (observed: 4×500 → 206 within ~40s). */
+  const reconnectTimerRef = useRef<number | null>(null);
   const reconnectStream = useCallback(
     (position: number, reason: string) => {
       retryPositionRef.current = Math.max(0, position);
@@ -245,11 +251,21 @@ export function Player({
       setError(null);
       setEnded(false);
       setBuffering(true);
-      setPlaybackAttempt((attempt) => attempt + 1);
       showOsd(reason);
+      const attempt = autoRetriesRef.current;
+      if (reconnectTimerRef.current != null) clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = window.setTimeout(() => {
+        reconnectTimerRef.current = null;
+        setPlaybackAttempt((prev) => prev + 1);
+      }, Math.min(9000, 800 + 1200 * attempt));
     },
     [showOsd]
   );
+
+  // Never re-key the video after unmount.
+  useEffect(() => () => {
+    if (reconnectTimerRef.current != null) clearTimeout(reconnectTimerRef.current);
+  }, []);
 
   const markProgress = useCallback(() => {
     stallSinceRef.current = null;
