@@ -10,17 +10,23 @@ import { appSecret } from "@/lib/env";
 import { getTelegramClient } from "@/lib/telegram/client";
 import { getEntity } from "@/lib/telegram/discovery";
 import { signToken } from "@/lib/stream/tokens";
-import { parseFileName } from "@/lib/normalize";
+import { parseFileName, titleMatchScore } from "@/lib/normalize";
 import { getTelegramSearchBotAsync } from "@/lib/settings";
 
 const SEARCH_WAIT_MS = 14_000;
 const FILE_WAIT_MS = 42_000;
-const POLL_MS = 700;
+// Worker isolates die with Cloudflare 1101/1102 when a single request burns
+// too much CPU. The bot's replies are always the newest messages in the chat,
+// so a smaller per-poll window (fewer MTProto decryptions per request) with a
+// slightly slower cadence finds the same replies at a fraction of the cost.
+const POLL_MS = 900;
 // The file-wait loop runs up to FILE_WAIT_MS inside a single request. Workers cap
 // subrequests per invocation (50 on the free plan), so it polls far less often and
 // reads fewer messages per poll than the search loop.
 const FILE_POLL_MS = 2_200;
 const FILE_POLL_LIMIT = 12;
+// Poll window for every loop on this isolate (see CPU note above).
+const HISTORY_LIMIT = 20;
 // Once a Start/deep-link step engages, the file bot usually has to PREPARE the
 // video (catalog lookup, copy) before sending it. Give that flow a longer
 // window and a slower cadence: 75s / 3.2s ≈ 23 polls + the fixed steps stays
@@ -314,23 +320,30 @@ async function recentIncoming(
   client: Awaited<ReturnType<typeof getTelegramClient>>,
   entity: unknown,
   afterId: number,
-  editedAfter?: Date
-): Promise<Api.Message[]> {
-  const items = await client.getMessages(entity as Parameters<typeof client.getMessages>[0], { limit: 50 });
-  return items
-    .filter((item): item is Api.Message => {
-      if (!(item instanceof Api.Message) || item.out) return false;
-      // New replies after our query…
-      if (item.id >= afterId) return true;
-      // …and OLD messages the bot EDITED after we asked. Several search bots
-      // answer a repeated query by editing their previous result message in
-      // place instead of posting a new one — without this the search sees
-      // nothing for any query the account has run recently.
-      // (teleproto exposes date/editDate as epoch SECONDS numbers.)
-      if (editedAfter && item.editDate && item.editDate * 1000 > editedAfter.getTime()) return true;
-      return false;
-    })
-    .sort((a, b) => a.id - b.id);
+  editedAfter?: Date,
+  /** Epoch SECONDS: also return older incoming messages newer than this as
+   * `fallback` — a bot that stays silent on a repeat query often answered the
+   * same query minutes ago, and those result buttons still work. */
+  fallbackAfterSec?: number
+): Promise<{ primary: Api.Message[]; fallback: Api.Message[] }> {
+  const items = await client.getMessages(entity as Parameters<typeof client.getMessages>[0], { limit: HISTORY_LIMIT });
+  const primary: Api.Message[] = [];
+  const fallback: Api.Message[] = [];
+  for (const item of items) {
+    if (!(item instanceof Api.Message) || item.out) continue;
+    // New replies after our query...
+    if (item.id >= afterId || (editedAfter && item.editDate && item.editDate * 1000 > editedAfter.getTime())) {
+      primary.push(item);
+      continue;
+    }
+    // ...OLD messages the bot EDITED after we asked count as primary too.
+    // Several search bots answer a repeated query by editing their previous
+    // result message in place instead of posting a new one — without this the
+    // search sees nothing for any query the account has run recently.
+    // (teleproto exposes date/editDate as epoch SECONDS numbers.)
+    if (fallbackAfterSec && item.date && item.date >= fallbackAfterSec) fallback.push(item);
+  }
+  return { primary, fallback };
 }
 
 /** Sends the movie title as a normal message and collects the bot's complete first result batch. */
@@ -344,14 +357,29 @@ export async function searchWithTelegramBot(title: string): Promise<MediaSource[
   const sentAt = new Date();
   const deadline = Date.now() + SEARCH_WAIT_MS;
   const results = new Map<string, MediaSource>();
+  // Selections from result messages the bot posted within the last five
+  // minutes — the same window the selection tokens stay valid for. Used only
+  // when the bot never answers the repeated query itself.
+  const fallbackAfterSec = Math.floor(sentAt.getTime() / 1000) - RESULT_TTL_SEC;
+  const fallbackResults = new Map<string, MediaSource>();
   let quietUntil = 0;
   // Last text-only bot reply — anti-spam / cooldown notices surface here so a
   // "no results" answer is never opaque again.
   let botNotice = "";
 
   while (Date.now() < deadline) {
-    const messages = await recentIncoming(client, entity, sent.id, sentAt);
-    for (const message of messages) {
+    const { primary, fallback } = await recentIncoming(client, entity, sent.id, sentAt, fallbackAfterSec);
+    for (const message of fallback) {
+      for (const source of selectionsFromMessage(message, bot)) {
+        // Only reuse results for the same movie: the fallback window can span
+        // a different query the bot answered minutes earlier.
+        const haystack = `${source.label} ${source.fileName ?? ""}`;
+        if (titleMatchScore(parseFileName(haystack).title, title) < 0.5 &&
+            titleMatchScore(haystack, title) < 0.5) continue;
+        fallbackResults.set(source.token, source);
+      }
+    }
+    for (const message of primary) {
       let usable = false;
       const doc = extractDocument(message);
       if (doc) {
@@ -368,7 +396,7 @@ export async function searchWithTelegramBot(title: string): Promise<MediaSource[
       // error so a "no results" answer is never opaque again.
       const text = (message.text ?? "").trim();
       if (!usable && text) {
-        botNotice = text.length > 140 ? text.slice(0, 140) + "…" : text;
+        botNotice = text.length > 140 ? text.slice(0, 140) + "..." : text;
       }
     }
 
@@ -382,9 +410,13 @@ export async function searchWithTelegramBot(title: string): Promise<MediaSource[
   }
 
   if (results.size > 0) return [...results.values()].slice(0, 20);
+  // The bot stayed silent for this repeat query, but it answered the same
+  // search minutes ago and those result buttons still start the same files —
+  // the video-reference flow works exactly this way. Reuse them.
+  if (fallbackResults.size > 0) return [...fallbackResults.values()].slice(0, 20);
   if (botNotice) {
     throw new Error(
-      "The Telegram search bot replied without results: “" + botNotice + "”. " +
+      "The Telegram search bot replied without results: " + JSON.stringify(botNotice.slice(0, 140)) + ". " +
         "Wait a moment and search again — bots often rate-limit rapid requests."
     );
   }
@@ -434,7 +466,7 @@ export async function debugBotSearchReply(title: string): Promise<BotSearchDebug
   const byId = new Map<number, BotSearchDebugEntry>();
 
   while (Date.now() < deadline) {
-    const items = await client.getMessages(entity as Parameters<typeof client.getMessages>[0], { limit: 50 });
+    const items = await client.getMessages(entity as Parameters<typeof client.getMessages>[0], { limit: HISTORY_LIMIT });
     for (const item of items) {
       if (!(item instanceof Api.Message) || item.out) continue;
       try {
@@ -503,7 +535,7 @@ async function existingDocumentKeys(
   entity: unknown,
   sinceSec?: number
 ): Promise<Set<string>> {
-  const messages = await client.getMessages(entity as Parameters<typeof client.getMessages>[0], { limit: 50 });
+  const messages = await client.getMessages(entity as Parameters<typeof client.getMessages>[0], { limit: HISTORY_LIMIT });
   return documentKeysFromMessages(messages, sinceSec);
 }
 
@@ -552,7 +584,7 @@ export async function selectTelegramBotResult(token: string): Promise<MediaSourc
   let entity = await getEntity(activeBot);
   const beforeSelection = await client.getMessages(
     entity as Parameters<typeof client.getMessages>[0],
-    { limit: 50 }
+    { limit: HISTORY_LIMIT }
   );
   let existingDocuments = documentKeysFromMessages(beforeSelection, sinceSec);
   trace.push(`dialog:${existingDocuments.size} known files`);

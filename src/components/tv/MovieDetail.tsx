@@ -50,33 +50,56 @@ export function MovieDetail({ movie }: { movie: MovieDetail }) {
     return () => document.removeEventListener("keydown", onKeyDown, true);
   }, [sourcesOpen]);
 
-  // Lazy-load sources on first open; keep the picker visible while loading
+  // Notes worth another round: bot rate-limit silence and transport hiccups.
+  // A note that stays the same across retries is final.
+  function retryableNote(note: string): boolean {
+    return /did not return|replied without results|temporarily|Could not|too many|rate/i.test(note);
+  }
+
+  // Lazy-load sources on first open; keep the picker visible while loading.
+  // Worker isolates occasionally die mid-search (Cloudflare 1101/1102 HTML 5xx)
+  // and the search bot rate-limits repeated queries by staying silent for a
+  // few seconds — both recover on a second attempt, so retry silently before
+  // surfacing any error. The user only sees a failure after 3 real rounds.
   async function loadSources() {
     setSourcesLoading(true);
     setNote(null);
-    try {
-      const res = await apiFetch(
-        `/api/sources?movieId=${movie.id}&title=${encodeURIComponent(movie.title)}${
-          movie.year ? `&year=${movie.year}` : ""
-        }`,
-        { cache: "no-store" }
-      );
-      const data = (await res.json().catch(() => ({}))) as {
-        sources?: MediaSource[];
-        note?: string;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error ?? data.note ?? "Sources are temporarily unavailable.");
+    let data: { sources?: MediaSource[]; note?: string; error?: string } = {};
+    let lastOk = false;
+    for (let round = 0; round < 3; round += 1) {
+      if (round > 0) await new Promise((r) => setTimeout(r, 1200 + 800 * round));
+      try {
+        const res = await apiFetch(
+          `/api/sources?movieId=${movie.id}&title=${encodeURIComponent(movie.title)}${
+            movie.year ? `&year=${movie.year}` : ""
+          }`,
+          { cache: "no-store" }
+        );
+        lastOk = res.ok;
+        data = (await res.json().catch(() => ({}))) as {
+          sources?: MediaSource[];
+          note?: string;
+          error?: string;
+        };
+        const sources = Array.isArray(data.sources) ? data.sources : [];
+        // A readable bot-side error is final only after the retry budget;
+        // everything else (bare 5xx with no JSON, transient bot silence) loops.
+        if (res.ok && sources.length > 0) break;
+        if (res.ok && sources.length === 0 && !data.note) break;
+        if (res.ok && sources.length === 0 && data.note && !retryableNote(data.note)) break;
+      } catch {
+        // Network/JSON failure — retry.
+        lastOk = false;
       }
+    }
+    if (lastOk) {
       setSources(Array.isArray(data.sources) ? data.sources : []);
       setNote(data.note ?? null);
-    } catch (err) {
+    } else {
       setSources([]);
-      setNote(err instanceof Error ? err.message : "Could not load sources. Please try again.");
-    } finally {
-      setSourcesLoading(false);
+      setNote(data.error ?? data.note ?? "Could not load sources. Please try again.");
     }
+    setSourcesLoading(false);
   }
 
   async function openSources() {
@@ -283,7 +306,7 @@ export function MovieDetail({ movie }: { movie: MovieDetail }) {
               {sources && sources.length === 0 && (
                 <div className="rounded-lg bg-white/5 p-4 text-sm text-white/65">
                   <p role={note ? "alert" : "status"}>{note ?? "No sources found."}</p>
-                  {note && (note.includes("temporarily") || note.includes("Could not")) && (
+                  {note && retryableNote(note) && (
                     <Focusable
                       id="detail-sources-retry"
                       onClick={() => void loadSources()}

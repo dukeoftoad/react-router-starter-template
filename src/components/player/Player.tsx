@@ -812,18 +812,30 @@ export function Player({
   async function openSources() {
     poke();
     if (!sources) {
-      try {
-        const res = await apiFetch(
-          `/api/sources?movieId=${movieId}&title=${encodeURIComponent(title)}`,
-          { cache: "no-store" }
-        );
-        const data = (await res.json()) as { sources?: MediaSource[]; note?: string };
-        setSources(data.sources ?? []);
-        setSourcesNote(data.note ?? null);
-      } catch {
-        setSourcesNote("Could not load sources");
-        setSources([]);
+      // Same silent-retry contract as the detail picker: isolate 5xxs and bot
+      // rate-limit silence recover on a second attempt; only after 3 rounds
+      // does the user see the note.
+      let data: { sources?: MediaSource[]; note?: string } = {};
+      let lastOk = false;
+      for (let round = 0; round < 3; round += 1) {
+        if (round > 0) await new Promise((r) => setTimeout(r, 1200 + 800 * round));
+        try {
+          const res = await apiFetch(
+            `/api/sources?movieId=${movieId}&title=${encodeURIComponent(title)}`,
+            { cache: "no-store" }
+          );
+          lastOk = res.ok;
+          data = (await res.json().catch(() => ({}))) as { sources?: MediaSource[]; note?: string };
+          const found = Array.isArray(data.sources) ? data.sources.length : 0;
+          const retryable = !data.note || /did not return|replied without results|temporarily|Could not|too many|rate/i.test(data.note);
+          if (res.ok && found > 0) break;
+          if (res.ok && found === 0 && !retryable) break;
+        } catch {
+          lastOk = false;
+        }
       }
+      setSources(lastOk ? (data.sources ?? []) : []);
+      setSourcesNote(lastOk ? (data.note ?? null) : (data.note ?? "Could not load sources"));
     }
     setSourcesOpen(true);
     setControlsVisible(true);

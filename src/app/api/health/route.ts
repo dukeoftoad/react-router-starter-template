@@ -103,6 +103,9 @@ export async function GET(req: Request) {
     const base = {
       ok: true,
       app: appName(),
+      // Deploy marker: bumped with each fix build so a pushed commit can be
+      // confirmed live from the outside.
+      build: "2026-12-15-bot-workflow-2",
       mode: (await requestDemoMode()) ? "demo" : "tmdb",
       tmdb: (await requestTmdbKey()) !== null,
       telegram: await requestTelegramConfigured(),

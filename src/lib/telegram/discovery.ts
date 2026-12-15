@@ -22,7 +22,10 @@ import {
 import { getChannelsAsync } from "@/lib/settings";
 
 const ENTITY_TTL_MS = 10 * 60 * 1000;
-const SEARCH_LIMIT = 60;
+// Matches are scored and the best 12 are returned; 40 server-side search hits
+// cover that comfortably while keeping the per-request CPU (MTProto decrypt of
+// every candidate message) well under the Workers resource ceiling.
+const SEARCH_LIMIT = 40;
 
 export interface DiscoveryResult {
   sources: MediaSource[];
