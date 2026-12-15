@@ -125,6 +125,16 @@ export async function GET(
     const detail = err instanceof Error ? err.message : String(err);
     console.error("[nebula] stream handler crash:", err);
     return json({ error: `Stream failed: ${detail}` }, { status: 502 });
+  } finally {
+    // A stream request that ended early (video element aborts its range
+    // request constantly) leaves pending MTProto download promises owned by
+    // a request that no longer exists. Without this recycle, the NEXT
+    // request reuses the cached client and workerd throws
+    // "This promise was created by a request that has since ended…" the
+    // moment those stale promises get settled — poisoning the isolate for
+    // every later request (the intermittent 500/1101/1102 cascade).
+    // Recycling hands every stream request a fresh transport instead.
+    await resetTelegramClient().catch(() => undefined);
   }
 }
 

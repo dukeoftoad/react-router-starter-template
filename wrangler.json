@@ -2,7 +2,7 @@
 	"$schema": "./node_modules/wrangler/config-schema.json",
 	"name": "react-router-starter-template",
 	"main": ".open-next/worker.js",
-	"compatibility_date": "2025-10-08",
+	"compatibility_date": "2025-11-01",
 	"compatibility_flags": [
 		"nodejs_compat",
 		"handle_cross_request_promise_resolution"
